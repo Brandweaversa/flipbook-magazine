@@ -140,6 +140,21 @@ export default function Reader({ slug }: { slug: string }) {
   const zoomLayerRef = useRef<HTMLDivElement | null>(null);
   const shieldRef = useRef<HTMLDivElement | null>(null);
   const [shotBusy, setShotBusy] = useState(false);
+  // Rectangular area selection for the screenshot tool: while `selecting`
+  // is true, a crosshair overlay covers the screen and the user drags a
+  // rubber-band rectangle over the part of the page(s) to capture.
+  const [selecting, setSelecting] = useState(false);
+  const [selRect, setSelRect] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  const selStartRef = useRef<{ x: number; y: number; active: boolean }>({
+    x: 0,
+    y: 0,
+    active: false,
+  });
   // A screenshot captured from the current view, uploaded and handed to
   // the team panel composer (nonce makes repeat shots re-trigger).
   const [shotAttach, setShotAttach] = useState<{
@@ -156,6 +171,10 @@ export default function Reader({ slug }: { slug: string }) {
         z.s === 1 && z.x === 0 && z.y === 0
           ? ""
           : `translate(${z.x}px, ${z.y}px) scale(${z.s})`;
+      // Counter-scale the comment pins so they keep their screen size and
+      // stay crisp (1:1 rasterized) at any zoom, instead of scaling up with
+      // the (texture-cached) layer and going blurry.
+      zoomLayerRef.current.style.setProperty("--pinScale", String(1 / z.s));
     }
     wrapRef.current?.classList.toggle("zoomed", z.s > 1);
     setZoomPct(Math.round(z.s * 100));
@@ -391,9 +410,20 @@ export default function Reader({ slug }: { slug: string }) {
     });
   }
 
-  // Render the currently visible spread (from the original page images, so
-  // it stays crisp) into a JPEG blob.
-  async function captureSpread(): Promise<Blob | null> {
+  // Capture a rectangular screen region (from the original page images, so
+  // it stays crisp at any zoom) into a JPEG blob. The rectangle may span
+  // parts of one or two visible pages; each intersecting page contributes
+  // the crop of its source image, drawn at the same relative screen
+  // position so the layout inside the snapshot matches what the user saw.
+  async function captureRegion(rect: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }): Promise<Blob | null> {
+    // Only the pages currently in view. Hidden pages are stacked at the
+    // same position by turn.js, so a pure geometry intersection would
+    // capture whatever hidden page happens to sit on top in the DOM.
     if (!flipRef.current || !window.jQuery) return null;
     let view: number[] = [];
     try {
@@ -401,40 +431,73 @@ export default function Reader({ slug }: { slug: string }) {
     } catch {
       return null;
     }
-    const vis = view.filter((n: number) => n > 0);
-    if (!vis.length) return null;
-    const rows = vis
-      .map((n) => pagesRef.current.find((p) => p.page_number === n))
-      .filter((p): p is PageRow => !!p);
-    if (!rows.length) return null;
+    const vis = new Set(view.filter((n: number) => n > 0));
+    const divs = Array.from(
+      flipRef.current?.querySelectorAll<HTMLElement>(".pageDiv") ?? []
+    ).filter((pd) => vis.has(Number(pd.dataset.pageNumber)));
+    const hits: {
+      pd: HTMLElement;
+      ix: number;
+      iy: number;
+      iw: number;
+      ih: number;
+    }[] = [];
+    for (const pd of divs) {
+      const r = pd.getBoundingClientRect();
+      const ix = Math.max(rect.x, r.left);
+      const iy = Math.max(rect.y, r.top);
+      const iw = Math.min(rect.x + rect.w, r.right) - ix;
+      const ih = Math.min(rect.y + rect.h, r.bottom) - iy;
+      if (iw > 4 && ih > 4) hits.push({ pd, ix, iy, iw, ih });
+    }
+    if (!hits.length) return null;
+    const rows = hits.map((h) =>
+      pagesRef.current.find((p) => p.page_number === Number(h.pd.dataset.pageNumber))
+    );
+    if (rows.some((p) => !p)) return null;
     try {
-      const imgs = await Promise.all(rows.map((p) => loadImg(imgUrl(p.image_path))));
+      const imgs = await Promise.all(
+        rows.map((p) => loadImg(imgUrl((p as PageRow).image_path)))
+      );
       if (imgs.some((i) => !i)) return null;
-      const ok = imgs as HTMLImageElement[];
-      const GUTTER = 10;
-      const totalW =
-        ok.reduce((s, i) => s + i.naturalWidth, 0) + GUTTER * (ok.length - 1);
-      const hMax = Math.max(...ok.map((i) => i.naturalHeight));
-      const k = Math.min(1, 2400 / totalW);
+      // Output scale: source-image pixels per screen pixel (the sharpest
+      // of the pages under the rectangle), capped so deep zooms stay sane.
+      let k = 0;
+      hits.forEach((h, i) => {
+        const img = imgs[i] as HTMLImageElement;
+        const r = h.pd.getBoundingClientRect();
+        k = Math.max(k, img.naturalWidth / Math.max(1, r.width));
+      });
+      k = Math.max(0.5, Math.min(k, 4));
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(totalW * k);
-      canvas.height = Math.round(hMax * k);
+      canvas.width = Math.max(1, Math.round(rect.w * k));
+      canvas.height = Math.max(1, Math.round(rect.h * k));
       const ctx = canvas.getContext("2d");
       if (!ctx) return null;
       ctx.fillStyle = "#101115";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      let x = 0;
-      ok.forEach((i) => {
-        const dw = i.naturalWidth * k;
-        const dh = i.naturalHeight * k;
+      hits.forEach((h, i) => {
+        const img = imgs[i] as HTMLImageElement;
+        const r = h.pd.getBoundingClientRect();
+        const fx = img.naturalWidth / Math.max(1, r.width);
+        const fy = img.naturalHeight / Math.max(1, r.height);
+        const sx = (h.ix - r.left) * fx;
+        const sy = (h.iy - r.top) * fy;
+        const sw = h.iw * fx;
+        const sh = h.ih * fy;
+        const dw = sw * (k / fx);
+        const dh = sh * (k / fy);
         ctx.drawImage(
-          i,
-          Math.round(x),
-          Math.round((canvas.height - dh) / 2),
+          img,
+          sx,
+          sy,
+          sw,
+          sh,
+          Math.round((h.ix - rect.x) * k),
+          Math.round((h.iy - rect.y) * k),
           Math.round(dw),
           Math.round(dh)
         );
-        x += dw + GUTTER * k;
       });
       return await new Promise<Blob | null>((res) => {
         try {
@@ -448,23 +511,42 @@ export default function Reader({ slug }: { slug: string }) {
     }
   }
 
-  // The 📷 button: capture the current view, attach it to a new comment.
-  // This "toggles commenting to the screenshot": the team panel opens with
-  // the screenshot already attached — just type and post.
-  async function shotAndComment() {
-    if (shotBusy) return;
+  // Enter rectangle-selection mode: crosshair overlay, drag a rectangle,
+  // release to capture that area and attach it to a new comment.
+  function startShotSelect() {
+    if (shotBusy || selecting) return;
     if (!userIdRef.current) {
       setShowLogin(true);
       showToast("Log in to comment on a screenshot.");
       return;
     }
+    setComposer(null);
+    setSelRect(null);
+    setSelecting(true);
+  }
+
+  function cancelShotSelect() {
+    selStartRef.current.active = false;
+    setSelRect(null);
+    setSelecting(false);
+  }
+
+  // The 📷 flow, part 2: upload the captured region and "toggle commenting
+  // to the screenshot" — the team panel opens with it already attached.
+  async function shotAndComment(rect: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }) {
+    if (shotBusy) return;
     if (!supabase || !bookIdRef.current) return;
     setShotBusy(true);
     try {
-      const blob = await captureSpread();
+      const blob = await captureRegion(rect);
       if (!blob) {
         showToast(
-          "Couldn't capture the screenshot — the page images may still be loading. Try again in a moment."
+          "Couldn't capture that area — drag over a visible page and try again."
         );
         return;
       }
@@ -487,6 +569,57 @@ export default function Reader({ slug }: { slug: string }) {
       setShotBusy(false);
     }
   }
+
+  // Rectangle drag handlers for the selection overlay.
+  function onSelDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (!e.isPrimary) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointer already gone — drag still tracked below */
+    }
+    selStartRef.current = { x: e.clientX, y: e.clientY, active: true };
+    setSelRect({ x: e.clientX, y: e.clientY, w: 0, h: 0 });
+  }
+
+  function onSelMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!selStartRef.current.active) return;
+    const s = selStartRef.current;
+    setSelRect({
+      x: Math.min(s.x, e.clientX),
+      y: Math.min(s.y, e.clientY),
+      w: Math.abs(e.clientX - s.x),
+      h: Math.abs(e.clientY - s.y),
+    });
+  }
+
+  function onSelUp(e: React.PointerEvent<HTMLDivElement>) {
+    if (!selStartRef.current.active) return;
+    selStartRef.current.active = false;
+    const s = selStartRef.current;
+    const rect = {
+      x: Math.min(s.x, e.clientX),
+      y: Math.min(s.y, e.clientY),
+      w: Math.abs(e.clientX - s.x),
+      h: Math.abs(e.clientY - s.y),
+    };
+    setSelRect(null);
+    // A click / stray tap: keep selection mode on so the user can retry.
+    if (rect.w < 14 || rect.h < 14) return;
+    setSelecting(false);
+    shotAndComment(rect);
+  }
+
+  // Esc leaves rectangle-selection mode.
+  useEffect(() => {
+    if (!selecting) return;
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") cancelShotSelect();
+    };
+    document.addEventListener("keydown", onEsc);
+    return () => document.removeEventListener("keydown", onEsc);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selecting]);
 
   // Make a comment pin pulse so the reader can spot it (used when jumping
   // here from the team panel).
@@ -1528,9 +1661,9 @@ export default function Reader({ slug }: { slug: string }) {
             <span className="zoomSep" />
             <button
               className="btn"
-              title="Screenshot this view and write a comment on it"
+              title="Comment on a screenshot: drag a rectangle over the part of the page you want to capture"
               disabled={shotBusy}
-              onClick={shotAndComment}
+              onClick={startShotSelect}
             >
               <IconCamera />
               <span className="hideSm">{shotBusy ? "Shooting…" : "Screenshot"}</span>
@@ -1538,6 +1671,42 @@ export default function Reader({ slug }: { slug: string }) {
           </div>
         )}
       </div>
+
+      {selecting && (
+        <>
+          <div
+            className="shotOverlay"
+            onPointerDown={onSelDown}
+            onPointerMove={onSelMove}
+            onPointerUp={onSelUp}
+            onPointerCancel={() => {
+              selStartRef.current.active = false;
+              setSelRect(null);
+            }}
+          >
+            {selRect && selRect.w > 1 && selRect.h > 1 && (
+              <div
+                className="shotRect"
+                style={{
+                  left: selRect.x,
+                  top: selRect.y,
+                  width: selRect.w,
+                  height: selRect.h,
+                }}
+              />
+            )}
+          </div>
+          <div className="shotHint">
+            <span>
+              <strong>Screenshot:</strong> drag a rectangle over the part of the
+              page you want to capture, then write your comment.
+            </span>
+            <button className="btn btnSmall" onClick={cancelShotSelect}>
+              Cancel (Esc)
+            </button>
+          </div>
+        </>
+      )}
 
       {busyImages > 0 && (
         <div className="readerImgStatus">

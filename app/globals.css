@@ -525,6 +525,56 @@ select:focus {
   background: rgba(255, 255, 255, 0.14);
   margin: 0 6px;
 }
+/* Rectangle selection for the screenshot tool: crosshair overlay + rubber
+   band. The overlay sits above everything (fixed, client coords = screen
+   coords) and dims everything outside the dragged rectangle. */
+.shotOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.shotRect {
+  position: fixed;
+  pointer-events: none;
+  border: 2px solid #fff;
+  outline: 1px solid rgba(0, 0, 0, 0.6);
+  background: rgba(79, 70, 229, 0.12);
+  box-shadow: 0 0 0 3000px rgba(8, 9, 11, 0.45);
+  border-radius: 2px;
+}
+.shotHint {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 81;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(92vw, 560px);
+  background: rgba(24, 25, 29, 0.94);
+  color: #e8ebf0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-size: 13px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+.shotHint .btn {
+  flex: none;
+  background: transparent;
+  border: none;
+  color: #9aa3b2;
+  box-shadow: none;
+  padding: 6px 8px;
+}
+.shotHint .btn:hover {
+  color: #e8ebf0;
+}
 #flipbook {
   position: relative;
 }
@@ -659,13 +709,16 @@ select:focus {
   justify-content: center;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
   padding: 0;
+  /* Stay crisp under zoom: the reader sets --pinScale = 1/zoom on the
+     zoom layer, so the badge always rasterizes at its natural 28px. */
+  transform: scale(var(--pinScale, 1));
   transition: transform 0.16s var(--ease), background-color 0.15s ease;
 }
 .commentPin:hover {
-  transform: scale(1.18);
+  transform: scale(calc(var(--pinScale, 1) * 1.18));
 }
 .commentPin:active {
-  transform: scale(0.94);
+  transform: scale(calc(var(--pinScale, 1) * 0.94));
 }
 .commentPin.pagePin {
   background: var(--blue);
@@ -673,17 +726,17 @@ select:focus {
 @keyframes pinBlink {
   0%,
   100% {
-    transform: scale(1);
+    transform: scale(var(--pinScale, 1));
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
   }
   20%,
   60% {
-    transform: scale(1.5);
+    transform: scale(calc(var(--pinScale, 1) * 1.5));
     box-shadow: 0 0 0 12px rgba(255, 59, 48, 0.28), 0 3px 10px rgba(0, 0, 0, 0.45);
   }
   40%,
   80% {
-    transform: scale(1.22);
+    transform: scale(calc(var(--pinScale, 1) * 1.22));
     box-shadow: 0 0 0 6px rgba(255, 59, 48, 0.14), 0 3px 10px rgba(0, 0, 0, 0.45);
   }
 }
@@ -1473,6 +1526,15 @@ select:focus {
   .zoomSep {
     margin: 0 4px;
     height: 14px;
+  }
+  /* Selection hint: keep it clear of the tall mobile header — park it just
+     above the zoom cluster */
+  .shotHint {
+    top: auto;
+    bottom: 64px;
+    left: 50%;
+    font-size: 12px;
+    padding: 8px 10px;
   }
   .topTitle {
     font-size: 15px;
