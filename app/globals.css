@@ -471,6 +471,16 @@ select:focus {
    behaves exactly as before; zoomed, a shield takes over the gestures. */
 .zoomLayer {
   transform-origin: center center;
+  /* Deliberately NO persistent will-change here: promoting this subtree to
+     its own composited layer pins the raster scale, and zooming would just
+     stretch the pre-zoom texture — page images and comment badges go
+     blurry (Chrome keeps rasterizing at the un-zoomed resolution). Without
+     the promotion Chrome repaints with the full zoom matrix, so images
+     re-sample from their original files and text stays sharp. While a pan
+     drag is active we do promote it (see .panActive) to keep the drag
+     smooth; the flag drops on release and the page re-sharpens. */
+}
+.readerStage.panActive .zoomLayer {
   will-change: transform;
 }
 .panShield {

@@ -177,6 +177,8 @@ export default function Reader({ slug }: { slug: string }) {
       zoomLayerRef.current.style.setProperty("--pinScale", String(1 / z.s));
     }
     wrapRef.current?.classList.toggle("zoomed", z.s > 1);
+    // Safety net: never come back to 100% with a stale drag promotion.
+    if (z.s <= 1) wrapRef.current?.classList.remove("panActive");
     setZoomPct(Math.round(z.s * 100));
   }
 
@@ -1301,10 +1303,16 @@ export default function Reader({ slug }: { slug: string }) {
           ty: zoomRef.current.y,
         };
         dragMoved = false;
+        // Promote the layer only for the duration of a pan drag: texture
+        // panning stays smooth, and on release the flag drops so the
+        // raster is redone at the settled zoom (crisp pages again).
+        wrapRef.current?.classList.add("panActive");
       } else if (activePointers.size === 2) {
         const [a, b] = Array.from(activePointers.values());
         pinchStart = { dist: Math.hypot(a.x - b.x, a.y - b.y), s: zoomRef.current.s };
         panStart = null;
+        // Pinch changes the scale — the raster must follow it, so demote.
+        wrapRef.current?.classList.remove("panActive");
       }
       ev.preventDefault();
     }
@@ -1340,6 +1348,10 @@ export default function Reader({ slug }: { slug: string }) {
       if (activePointers.size === 0 && panStart) {
         if (had && !dragMoved) forwardTap(ev.clientX, ev.clientY);
         panStart = null;
+      }
+      if (activePointers.size === 0) {
+        // Back to normal rasterization: repaint at the settled zoom.
+        wrapRef.current?.classList.remove("panActive");
       }
     }
 
