@@ -54,12 +54,6 @@ interface ComposerState {
   left: number;
   top: number;
 }
-interface PinPopState {
-  left: number;
-  top: number;
-  page: number;
-  key: string;
-}
 
 function clampLeft(px: number): number {
   const max = (typeof window !== "undefined" ? window.innerWidth : 1200) - 316;
@@ -84,9 +78,14 @@ export default function Reader({ slug }: { slug: string }) {
   const [showLogin, setShowLogin] = useState(false);
   const [welcomeBack, setWelcomeBack] = useState<number | null>(null);
   const [composer, setComposer] = useState<ComposerState | null>(null);
-  const [pinPop, setPinPop] = useState<PinPopState | null>(null);
   const [draft, setDraft] = useState("");
   const [busyImages, setBusyImages] = useState(0);
+  // When a comment pin is clicked on a page, the team panel opens scrolled
+  // to (and blinking) that comment. nonce makes repeat clicks re-trigger.
+  const [panelFocus, setPanelFocus] = useState<{
+    commentId: string;
+    nonce: number;
+  } | null>(null);
 
   // collaboration
   const [panelOpen, setPanelOpen] = useState(false);
@@ -154,7 +153,6 @@ export default function Reader({ slug }: { slug: string }) {
     setCommentMode(next);
     commentModeRef.current = next;
     if (next) {
-      setPinPop(null);
       setComposer(null);
       showToast("Comment mode is ON - click any spot on a page to write a comment there.");
     } else {
@@ -191,7 +189,6 @@ export default function Reader({ slug }: { slug: string }) {
     if (!supabase) return;
     await supabase.from("comments").delete().eq("id", id);
     await refreshComments();
-    setPinPop(null);
     showToast("Comment deleted.");
   }
 
@@ -232,16 +229,51 @@ export default function Reader({ slug }: { slug: string }) {
     else f.turn("next");
   }
 
+  // Make a comment pin pulse so the reader can spot it (used when jumping
+  // here from the team panel).
+  function blinkPin(commentId: string, delay = 0) {
+    window.setTimeout(() => {
+      const el = flipRef.current?.querySelector<HTMLElement>(
+        `.commentPin[data-comment-id="${commentId}"]`
+      );
+      if (!el) return;
+      el.classList.remove("pinBlink");
+      void el.offsetWidth; // restart the CSS animation
+      el.classList.add("pinBlink");
+      window.setTimeout(() => el.classList.remove("pinBlink"), 3200);
+    }, delay);
+  }
+
+  // "Show on page" from the team panel: flip to the comment's page (if it is
+  // not visible already) and blink its pin.
+  function goToComment(page: number, commentId: string) {
+    if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+    const f = window.jQuery(flipRef.current);
+    let view: number[] = [];
+    try {
+      view = f.turn("view");
+    } catch {
+      return;
+    }
+    const vis = view.filter((n: number) => n > 0);
+    if (vis.length === 0 || !vis.includes(page)) {
+      try {
+        f.turn("page", page);
+      } catch {
+        /* ignore */
+      }
+      blinkPin(commentId, 950); // wait for the flip (800 ms) to finish
+    } else {
+      blinkPin(commentId, 120);
+    }
+  }
+
   function continueReading() {
     if (welcomeBack && flipRef.current && window.jQuery && initedRef.current) {
       window.jQuery(flipRef.current).turn("page", welcomeBack);
     }
     setWelcomeBack(null);
   }
-
-  const pinComments = pinPop
-    ? comments.filter((c) => c.page_number === pinPop.page && keyOf(c) === pinPop.key)
-    : [];
 
   // Someone is editing a page the reader is currently looking at?
   const editingHere = presenceList.filter(
@@ -367,9 +399,23 @@ export default function Reader({ slug }: { slug: string }) {
             pd.appendChild(box);
           });
 
+        // Replies per parent comment, so pin numbers grow when people reply.
+        const replyCounts = new Map<string, number>();
+        allComments.forEach((c) => {
+          if (c.parent_id) {
+            replyCounts.set(c.parent_id, (replyCounts.get(c.parent_id) || 0) + 1);
+          }
+        });
+        const totalFor = (c: CommentRow) => 1 + (replyCounts.get(c.id) || 0);
+
+        const openThread = (first: CommentRow) => {
+          setComposer(null);
+          setPanelFocus({ commentId: first.id, nonce: Date.now() });
+          setPanelOpen(true);
+        };
+
         const groups = new Map<string, CommentRow[]>();
-        // Only top-level, pinned comments become map pins. Replies and the
-        // team-panel comments (no pin position) live in the panel drawer.
+        // Positioned comments become clustered pins at their exact spot.
         allComments
           .filter((c) => c.page_number === pn && !c.parent_id && c.x !== null && c.y !== null)
           .forEach((c) => {
@@ -378,21 +424,47 @@ export default function Reader({ slug }: { slug: string }) {
             arr.push(c);
             groups.set(k, arr);
           });
-        groups.forEach((arr, k) => {
+        groups.forEach((arr) => {
           const c0 = arr[0];
           const pin = document.createElement("button");
           pin.className = "ovl commentPin";
-          pin.textContent = String(arr.length);
+          pin.textContent = String(arr.reduce((n, c) => n + totalFor(c), 0));
           pin.style.left = (c0.x || 0) + "%";
           pin.style.top = (c0.y || 0) + "%";
+          pin.dataset.pageNumber = String(pn);
+          pin.dataset.commentId = c0.id;
+          pin.title = "Show this comment in the team panel";
           pin.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            const r = pin.getBoundingClientRect();
-            setComposer(null);
-            setPinPop({ left: r.left, top: r.top, page: pn, key: k });
+            openThread(c0);
           });
           pd.appendChild(pin);
         });
+
+        // Comments posted from the team panel have no exact position on the
+        // page. Group them into one "page comments" pin at the top-right of
+        // the page so their number changes live as teammates comment.
+        const loose = allComments.filter(
+          (c) =>
+            c.page_number === pn &&
+            !c.parent_id &&
+            (c.x === null || c.y === null)
+        );
+        if (loose.length > 0) {
+          const pin = document.createElement("button");
+          pin.className = "ovl commentPin pagePin";
+          pin.textContent = String(loose.reduce((n, c) => n + totalFor(c), 0));
+          pin.style.left = "92%";
+          pin.style.top = "7%";
+          pin.dataset.pageNumber = String(pn);
+          pin.dataset.commentId = loose[0].id;
+          pin.title = "Show the page comments in the team panel";
+          pin.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            openThread(loose[0]);
+          });
+          pd.appendChild(pin);
+        }
       });
     }
 
@@ -605,7 +677,6 @@ export default function Reader({ slug }: { slug: string }) {
       const r = pd.getBoundingClientRect();
       const x = ((ev.clientX - r.left) / Math.max(1, r.width)) * 100;
       const y = ((ev.clientY - r.top) / Math.max(1, r.height)) * 100;
-      setPinPop(null);
       setComposer({
         page: Number(pd.dataset.pageNumber),
         x: Math.max(0, Math.min(100, x)),
@@ -728,7 +799,10 @@ export default function Reader({ slug }: { slug: string }) {
           {book && (
             <button
               className={"btn " + (panelOpen ? "btnPrimary" : "")}
-              onClick={() => setPanelOpen(!panelOpen)}
+              onClick={() => {
+                if (!panelOpen) setPanelFocus(null);
+                setPanelOpen(!panelOpen);
+              }}
             >
               {panelOpen ? "Hide team panel" : "Team panel"}
             </button>
@@ -832,47 +906,6 @@ export default function Reader({ slug }: { slug: string }) {
         </div>
       )}
 
-      {pinPop && (
-        <div className="popup" style={{ left: clampLeft(pinPop.left), top: clampTop(pinPop.top) }}>
-          <div className="popupTitle">Comments - page {pinPop.page}</div>
-          {pinComments.length === 0 && <p className="muted small">No comments here.</p>}
-          {pinComments.map((c) => (
-            <div key={c.id} className="commentItem">
-              <div className="commentMeta">
-                {c.email || "Anonymous"} · {new Date(c.created_at).toLocaleString()}
-              </div>
-              <div>{c.body}</div>
-              {userIdRef.current === c.user_id && (
-                <button className="btn btnTiny btnDanger" onClick={() => deleteComment(c.id)}>
-                  Delete
-                </button>
-              )}
-            </div>
-          ))}
-          <div className="popupActions">
-            <button
-              className="btn btnSmall"
-              onClick={() => {
-                const first = pinComments[0];
-                setComposer({
-                  page: pinPop.page,
-                  x: first?.x ?? 50,
-                  y: first?.y ?? 50,
-                  left: pinPop.left,
-                  top: pinPop.top,
-                });
-                setPinPop(null);
-              }}
-            >
-              Add comment here
-            </button>
-            <button className="btn btnSmall" onClick={() => setPinPop(null)}>
-              Close
-            </button>
-          </div>
-        </div>
-      )}
-
       {panelOpen && book && (
         <CommentsPanel
           slug={book.slug}
@@ -884,7 +917,12 @@ export default function Reader({ slug }: { slug: string }) {
           userEmail={sessionEmail}
           displayName={profile?.display_name || ""}
           viewPages={viewPages}
-          onClose={() => setPanelOpen(false)}
+          focus={panelFocus}
+          onGoToPage={goToComment}
+          onClose={() => {
+            setPanelOpen(false);
+            setPanelFocus(null);
+          }}
         />
       )}
 

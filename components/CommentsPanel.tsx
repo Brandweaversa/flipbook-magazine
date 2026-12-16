@@ -32,6 +32,11 @@ interface Props {
   userEmail: string | null;
   displayName: string;
   viewPages: number[];
+  // Set when a comment pin is clicked on a page: the panel scrolls to that
+  // comment and blinks it. nonce makes repeat clicks re-trigger.
+  focus?: { commentId: string; nonce: number } | null;
+  // Jump from a comment in the panel to its page in the flipbook.
+  onGoToPage?: (page: number, commentId: string) => void;
   onClose: () => void;
 }
 
@@ -52,6 +57,8 @@ export default function CommentsPanel({
   userEmail,
   displayName,
   viewPages,
+  focus = null,
+  onGoToPage,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<Tab>("page");
@@ -107,6 +114,44 @@ export default function CommentsPanel({
           );
     return base.sort((x, y) => (x.created_at < y.created_at ? -1 : 1));
   }, [topLevel, tab, viewPages]);
+
+  // Live counts for the tab badges (thread + its replies), so the numbers
+  // change the moment teammates comment or reply.
+  const tabCounts = useMemo(() => {
+    const withReplies = (list: CommentRow[]): number =>
+      list.reduce((n, c) => n + 1 + (replyMap.get(c.id)?.length || 0), 0);
+    return {
+      page: withReplies(
+        topLevel.filter(
+          (c) =>
+            c.page_number !== null &&
+            (viewPages.length === 0 || viewPages.includes(c.page_number))
+        )
+      ),
+      discussion: withReplies(topLevel.filter((c) => c.page_number === null)),
+    };
+  }, [topLevel, replyMap, viewPages]);
+
+  // A pin was clicked on a page: switch to the page tab, scroll the thread
+  // into view and blink it so the reader sees who commented.
+  useEffect(() => {
+    if (!focus) return;
+    setTab("page");
+    setReplyTo(null);
+    const t = window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(
+        `.thread[data-comment-id="${focus.commentId}"]`
+      );
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("threadBlink");
+      void el.offsetWidth; // restart the CSS animation
+      el.classList.add("threadBlink");
+      window.setTimeout(() => el.classList.remove("threadBlink"), 2800);
+    }, 180);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus?.commentId, focus?.nonce]);
 
   // ---------- mention autocomplete ----------
   function onDraftChange(v: string) {
@@ -335,7 +380,11 @@ export default function CommentsPanel({
     const replies = replyMap.get(t.id) || [];
     const author = t.email || "Anonymous";
     return (
-      <div key={t.id} className={"thread" + (t.resolved ? " resolved" : "")}>
+      <div
+        key={t.id}
+        data-comment-id={t.id}
+        className={"thread" + (t.resolved ? " resolved" : "")}
+      >
         <div className="commentMeta">
           <span
             className="avatarDot sm"
@@ -345,7 +394,15 @@ export default function CommentsPanel({
           </span>{" "}
           <strong>{author}</strong>
           {t.page_number ? (
-            <span> · page {t.page_number}</span>
+            <button
+              className="pageJump"
+              title="Go to this page and highlight the comment"
+              onClick={() => {
+                if (t.page_number) onGoToPage?.(t.page_number, t.id);
+              }}
+            >
+              page {t.page_number}
+            </button>
           ) : (
             <span> · discussion</span>
           )}
@@ -380,6 +437,17 @@ export default function CommentsPanel({
           {userId && (
             <button className="btn btnTiny" onClick={() => toggleResolve(t)}>
               {t.resolved ? "Reopen" : "Resolve"}
+            </button>
+          )}
+          {Boolean(t.page_number) && onGoToPage && (
+            <button
+              className="btn btnTiny"
+              title="Flip to this page and blink the comment pin"
+              onClick={() => {
+                if (t.page_number) onGoToPage(t.page_number, t.id);
+              }}
+            >
+              Show on page
             </button>
           )}
           {userId === t.user_id && (
@@ -465,13 +533,14 @@ export default function CommentsPanel({
     <>
       <div className="drawerBack" onClick={onClose} />
       <aside className="drawer">
+        <div className="sheetGrabber" aria-hidden="true" />
         <div className="drawerHead">
           <div>
             <strong>{bookTitle}</strong>
             <div className="muted small">Team comments &amp; activity</div>
           </div>
           <button className="btn btnSmall" onClick={onClose}>
-            Close
+            Done
           </button>
         </div>
         <div className="drawerTabs">
@@ -480,12 +549,18 @@ export default function CommentsPanel({
             onClick={() => setTab("page")}
           >
             This page
+            {tabCounts.page > 0 && (
+              <span className="tabBadge">{tabCounts.page}</span>
+            )}
           </button>
           <button
             className={"drawerTab" + (tab === "discussion" ? " active" : "")}
             onClick={() => setTab("discussion")}
           >
             Discussion
+            {tabCounts.discussion > 0 && (
+              <span className="tabBadge">{tabCounts.discussion}</span>
+            )}
           </button>
           <button
             className={"drawerTab" + (tab === "activity" ? " active" : "")}

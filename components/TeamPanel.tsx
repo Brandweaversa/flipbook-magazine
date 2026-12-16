@@ -185,9 +185,9 @@ export default function TeamPanel({ bookId, me }: Props) {
             ) : (
               <>
                 <select
+                  className="iosSelect wFull"
                   value={addId}
                   onChange={(e) => setAddId(e.target.value)}
-                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid #c9cfda" }}
                 >
                   <option value="">Choose a person…</option>
                   {candidates.map((p) => (
@@ -198,9 +198,9 @@ export default function TeamPanel({ bookId, me }: Props) {
                 </select>
                 <label>Role</label>
                 <select
+                  className="iosSelect wFull"
                   value={addRole}
                   onChange={(e) => setAddRole(e.target.value)}
-                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid #c9cfda" }}
                 >
                   {ROLES.map((r) => (
                     <option key={r} value={r}>

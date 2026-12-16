@@ -589,11 +589,7 @@ export default function AdminApp() {
         </div>
       </header>
 
-      {note && (
-        <div className={noteIsError ? "errorBox" : "card"} style={{ maxWidth: "100%", padding: "10px 14px" }}>
-          {note}
-        </div>
-      )}
+      {note && <div className={noteIsError ? "errorBox" : "noteBox"}>{note}</div>}
       {busyMsg && <div className="progressLine">{busyMsg}</div>}
 
       <div className="adminGrid">
@@ -745,9 +741,9 @@ export default function AdminApp() {
                 </p>
                 <label>Page</label>
                 <select
+                  className="iosSelect wFull"
                   value={linkPageId}
                   onChange={(e) => setLinkPageId(e.target.value)}
-                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid #c9cfda" }}
                 >
                   <option value="">Choose a page…</option>
                   {pages.map((p) => (
@@ -788,7 +784,7 @@ export default function AdminApp() {
                               onClick={() => deleteLink(l.id)}
                               title="Remove this link"
                             >
-                              x
+                              ✕
                             </button>
                           </div>
                         ))}
