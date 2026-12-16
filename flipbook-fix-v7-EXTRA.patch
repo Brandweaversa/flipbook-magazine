@@ -1,0 +1,17 @@
+diff --git a/app/globals.css b/app/globals.css
+index 5dc4fef..2bdb428 100644
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -466,6 +466,12 @@ select:focus {
+   padding: 26px 12px 44px;
+   position: relative;
+   overflow: hidden;
++  /* Isolate the flipbook as its own stacking context: turn.js writes inline
++     z-indexes of `totalPages` onto its page wrappers, which for books with
++     more pages than the header's z-index would paint OVER the header, the
++     notification menu, drawers and modals. Isolation keeps those page
++     z-indexes contained inside the stage — the page chrome always wins. */
++  isolation: isolate;
+ }
+ /* Zoom / pan / reset view. At 100% the transform is empty, so turn.js
+    behaves exactly as before; zoomed, a shield takes over the gestures. */
