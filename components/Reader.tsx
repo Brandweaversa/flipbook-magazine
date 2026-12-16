@@ -81,6 +81,7 @@ export default function Reader({ slug }: { slug: string }) {
   const [composer, setComposer] = useState<ComposerState | null>(null);
   const [pinPop, setPinPop] = useState<PinPopState | null>(null);
   const [draft, setDraft] = useState("");
+  const [busyImages, setBusyImages] = useState(0);
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const flipRef = useRef<HTMLDivElement | null>(null);
@@ -92,6 +93,8 @@ export default function Reader({ slug }: { slug: string }) {
   const commentModeRef = useRef(false);
   const initedRef = useRef(false);
   const aspectRef = useRef(0.72);
+  const loadedRef = useRef<Set<number>>(new Set());
+  const busyCountRef = useRef(0);
   const rebuildRef = useRef<(() => void) | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -265,6 +268,55 @@ export default function Reader({ slug }: { slug: string }) {
       else setPageLabel(`Page ${vis[0]} of ${total}`);
     }
 
+    function bumpBusy(delta: number) {
+      busyCountRef.current = Math.max(0, busyCountRef.current + delta);
+      setBusyImages(busyCountRef.current);
+    }
+
+    // Load the image for one page (only once, only when near the reader)
+    function applyImage(pn: number) {
+      if (!flipRef.current) return;
+      if (loadedRef.current.has(pn)) return;
+      const p = pagesRef.current.find((x) => x.page_number === pn);
+      const el = flipRef.current.querySelector<HTMLElement>(
+        `.pageDiv[data-page-number="${pn}"]`
+      );
+      if (!p || !el) return;
+      loadedRef.current.add(pn);
+      bumpBusy(1);
+      const img = new Image();
+      img.onload = () => {
+        el.style.backgroundImage = `url("${imgUrl(p.image_path)}")`;
+        el.classList.remove("pageLoading");
+        el.classList.remove("pageError");
+        bumpBusy(-1);
+      };
+      img.onerror = () => {
+        el.classList.remove("pageLoading");
+        el.classList.add("pageError");
+        bumpBusy(-1);
+      };
+      img.src = imgUrl(p.image_path);
+    }
+
+    // Make sure every page close to what the reader sees is loaded:
+    // the visible spread, 2 pages behind and 3 pages ahead.
+    function ensureNear() {
+      if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+      let view: number[] = [];
+      try {
+        view = window.jQuery(flipRef.current).turn("view");
+      } catch {
+        return;
+      }
+      const total = pagesRef.current.length;
+      const vis = view.filter((n: number) => n > 0);
+      if (vis.length === 0) return;
+      const from = Math.max(1, Math.min(...vis) - 2);
+      const to = Math.min(total, Math.max(...vis) + 3);
+      for (let n = from; n <= to; n++) applyImage(n);
+    }
+
     function rebuildOverlays() {
       const flip = flipRef.current;
       if (!flip) return;
@@ -326,9 +378,9 @@ export default function Reader({ slug }: { slug: string }) {
       const pages = pagesRef.current;
       pages.forEach((p) => {
         const d = document.createElement("div");
-        d.className = "pageDiv";
+        d.className = "pageDiv pageLoading";
         d.dataset.pageNumber = String(p.page_number);
-        d.style.backgroundImage = `url("${imgUrl(p.image_path)}")`;
+        // No backgroundImage here - images load on demand via ensureNear().
         flipRef.current!.appendChild(d);
       });
       const size = computeSize(aspect);
@@ -342,8 +394,12 @@ export default function Reader({ slug }: { slug: string }) {
         gradients: true,
         acceleration: true,
         when: {
+          turning: function () {
+            ensureNear();
+          },
           turned: function (_e: unknown, _page: number) {
             updateLabel();
+            ensureNear();
             if (flipRef.current && window.jQuery) {
               try {
                 const view: number[] = window.jQuery(flipRef.current).turn("view");
@@ -360,6 +416,7 @@ export default function Reader({ slug }: { slug: string }) {
       rebuildRef.current = rebuildOverlays;
       rebuildOverlays();
       updateLabel();
+      ensureNear();
       setPhase("ready");
     }
 
@@ -440,10 +497,27 @@ export default function Reader({ slug }: { slug: string }) {
       }
       if (cancelled) return;
 
+      // Open the book immediately with an estimated shape, then quietly
+      // correct the proportions once the first page has downloaded.
+      buildAndInit(0.72);
+
       const first = new Image();
-      first.onload = () =>
-        buildAndInit(first.naturalWidth / Math.max(1, first.naturalHeight));
-      first.onerror = () => buildAndInit(0.72);
+      first.onload = () => {
+        if (cancelled) return;
+        const ratio = first.naturalWidth / Math.max(1, first.naturalHeight);
+        if (
+          isFinite(ratio) &&
+          ratio > 0.2 &&
+          ratio < 3 &&
+          Math.abs(ratio - aspectRef.current) > 0.02
+        ) {
+          aspectRef.current = ratio;
+          onResize();
+        }
+      };
+      first.onerror = () => {
+        /* page shimmer shows the error instead */
+      };
       first.src = imgUrl(pages[0].image_path);
     }
 
@@ -519,6 +593,8 @@ export default function Reader({ slug }: { slug: string }) {
         }
       }
       initedRef.current = false;
+      loadedRef.current = new Set();
+      busyCountRef.current = 0;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug]);
@@ -542,28 +618,10 @@ export default function Reader({ slug }: { slug: string }) {
     );
   }
 
-  if (phase === "loading") {
-    return (
-      <div className="pageWrap">
-        <p className="muted">Loading magazine…</p>
-      </div>
-    );
-  }
-
-  if (phase === "error") {
-    return (
-      <div className="pageWrap">
-        <div className="card">
-          <h2>Oops</h2>
-          <p>{errMsg}</p>
-          <Link className="btn" href="/">
-            Back to library
-          </Link>
-        </div>
-      </div>
-    );
-  }
-
+  // The flipbook container must ALWAYS be mounted (in every phase), because
+  // buildAndInit() writes the page divs into it before phase becomes "ready".
+  // Earlier versions only rendered it when ready, which deadlocked the reader
+  // on "Loading magazine…" forever.
   return (
     <div>
       <header className="topbar readerBar">
@@ -626,8 +684,28 @@ export default function Reader({ slug }: { slug: string }) {
       )}
 
       <div className={"readerStage" + (commentMode ? " commentModeOn" : "")} ref={wrapRef}>
+        {phase === "loading" && (
+          <p className="muted" style={{ color: "#cfd4dc" }}>
+            Loading magazine…
+          </p>
+        )}
+        {phase === "error" && (
+          <div className="card">
+            <h2>Oops</h2>
+            <p>{errMsg}</p>
+            <Link className="btn" href="/">
+              Back to library
+            </Link>
+          </div>
+        )}
         <div id="flipbook" ref={flipRef} />
       </div>
+
+      {busyImages > 0 && (
+        <div className="readerImgStatus">
+          Preparing pages… {busyImages} left
+        </div>
+      )}
 
       {toast && <div className="toast">{toast}</div>}
 

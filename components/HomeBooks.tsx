@@ -111,7 +111,7 @@ export default function HomeBooks() {
               <div className="cover">
                 {covers[b.id]?.url ? (
                   // eslint-disable-next-line @next/next/no-img-element
-                  <img src={covers[b.id].url} alt={b.title} />
+                  <img src={covers[b.id].url} alt={b.title} loading="lazy" />
                 ) : (
                   <div className="coverEmpty">No pages yet</div>
                 )}

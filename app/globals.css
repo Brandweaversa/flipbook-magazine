@@ -473,3 +473,35 @@ label {
   padding: 6px 0;
   overflow-wrap: anywhere;
 }
+
+/* ============ lazy page loading (reader) ============ */
+/* A page shows a soft shimmer until its image has downloaded. */
+.pageDiv.pageLoading {
+  background-image: none !important;
+  background: linear-gradient(110deg, #23262d 30%, #2f333c 45%, #23262d 60%);
+  background-size: 230% 100%;
+  animation: pageShimmer 1.3s linear infinite;
+}
+@keyframes pageShimmer {
+  0% {
+    background-position: 130% 0;
+  }
+  100% {
+    background-position: -130% 0;
+  }
+}
+.pageDiv.pageError {
+  background-image: none !important;
+  background-color: #41262a;
+}
+.readerImgStatus {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  background: rgba(23, 26, 32, 0.85);
+  color: #cfd4dc;
+  font-size: 12px;
+  border-radius: 999px;
+  padding: 6px 12px;
+  z-index: 85;
+}

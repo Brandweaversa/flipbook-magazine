@@ -19,6 +19,37 @@ function pageUrl(path: string): string {
   return supabase.storage.from(PAGES_BUCKET).getPublicUrl(path).data.publicUrl;
 }
 
+// Magazine pages are shown on screen at about 570 px wide, so anything much
+// wider than 1600 px is wasted weight for readers. Uploads and replacements
+// are resized (and re-encoded as high-quality JPEG) in the browser before
+// they ever reach Supabase. If the file is already small, it is kept as-is.
+const MAX_UPLOAD_WIDTH = 1600;
+
+async function shrinkImage(file: File): Promise<File> {
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_UPLOAD_WIDTH / bmp.width);
+    if (scale >= 1 && file.size < 450 * 1024) return file; // already light
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(bmp, 0, 0, w, h);
+    if (typeof bmp.close === "function") bmp.close();
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.85)
+    );
+    if (!blob) return file;
+    const name = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], name, { type: "image/jpeg" });
+  } catch {
+    return file; // could not process - upload the original
+  }
+}
+
 interface Rect {
   x: number;
   y: number;
@@ -177,12 +208,14 @@ export default function AdminApp() {
     let failed = 0;
     for (let i = 0; i < images.length; i++) {
       const f = images[i];
-      setBusyMsg(`Uploading page ${done + 1} of ${images.length}…`);
-      const safe = f.name.replace(/[^\w.\-]+/g, "-");
+      setBusyMsg(`Preparing page ${i + 1} of ${images.length}…`);
+      const shrunk = await shrinkImage(f);
+      setBusyMsg(`Uploading page ${i + 1} of ${images.length}…`);
+      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
       const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
       const { error: upErr } = await supabase.storage
         .from(PAGES_BUCKET)
-        .upload(path, f, { cacheControl: "3600", upsert: false });
+        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
       if (upErr) {
         failed++;
         continue;
@@ -247,6 +280,45 @@ export default function AdminApp() {
     setBusyMsg("");
     await loadActive();
     say("Page deleted and order fixed.");
+  }
+
+  // ---------- replace one page's image (keeps its number and order) ----------
+  async function replacePage(page: PageRow, e: React.ChangeEvent<HTMLInputElement>) {
+    const files = e.target.files;
+    if (!files || !files[0] || !supabase || !activeBook) return;
+    e.target.value = "";
+    const f = files[0];
+    if (!f.type.startsWith("image/")) {
+      say("That file is not an image. Use a JPG, PNG or WEBP file.", true);
+      return;
+    }
+    setBusyMsg(`Preparing new image for page ${page.page_number}…`);
+    const shrunk = await shrinkImage(f);
+    setBusyMsg(`Replacing page ${page.page_number}…`);
+    const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+    const path = `${activeBook.slug}/${Date.now()}-replace-${page.page_number}-${safe}`;
+    const { error: upErr } = await supabase.storage
+      .from(PAGES_BUCKET)
+      .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+    if (upErr) {
+      setBusyMsg("");
+      say(upErr.message, true);
+      return;
+    }
+    const { error: updErr } = await supabase
+      .from("pages")
+      .update({ image_path: path })
+      .eq("id", page.id);
+    if (updErr) {
+      await supabase.storage.from(PAGES_BUCKET).remove([path]);
+      setBusyMsg("");
+      say(updErr.message, true);
+      return;
+    }
+    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+    setBusyMsg("");
+    await loadActive();
+    say(`Page ${page.page_number} replaced.`);
   }
 
   async function deleteBook() {
@@ -494,8 +566,9 @@ export default function AdminApp() {
                 <h2>Pages of “{activeBook.title}”</h2>
                 <p className="muted small">
                   Tip: name your files 01.jpg, 02.jpg, 03.jpg… so they upload in
-                  the right order. You can still fix the order afterwards with
-                  the arrow buttons.
+                  the right order. Images are automatically resized to keep the
+                  reader fast. Fix the order with the arrow buttons, or use
+                  Replace to swap one page's image.
                 </p>
                 <label className="dropHint">
                   <input
@@ -521,7 +594,12 @@ export default function AdminApp() {
                   {pages.map((p, i) => (
                     <div key={p.id} className="pageRow">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img className="thumb" src={pageUrl(p.image_path)} alt={`Page ${p.page_number}`} />
+                      <img
+                        className="thumb"
+                        src={pageUrl(p.image_path)}
+                        alt={`Page ${p.page_number}`}
+                        loading="lazy"
+                      />
                       <div>
                         <strong>Page {p.page_number}</strong>
                         <div className="muted small">{p.image_path.split("/").pop()}</div>
@@ -533,6 +611,15 @@ export default function AdminApp() {
                         <button className="btn btnTiny" onClick={() => movePage(i, 1)} title="Move down">
                           &darr;
                         </button>
+                        <label className="btn btnTiny" title="Swap this page's image">
+                          <input
+                            type="file"
+                            accept="image/*"
+                            style={{ display: "none" }}
+                            onChange={(e) => replacePage(p, e)}
+                          />
+                          <span style={{ pointerEvents: "none" }}>Replace</span>
+                        </label>
                         <button className="btn btnTiny btnDanger" onClick={() => deletePage(p)}>
                           Delete
                         </button>
