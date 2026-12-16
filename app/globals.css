@@ -417,6 +417,46 @@ select:focus {
   min-width: 84px;
   text-align: center;
 }
+/* First / page indicator / jump box / Last cluster in the reader top bar */
+.pageNav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.jumpBox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pageJump {
+  width: 46px;
+  border: none;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--label);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  padding: 6px 6px;
+}
+.pageJump:focus {
+  outline: 2px solid var(--blue);
+  outline-offset: 0;
+  background: #fff;
+}
+.pageJump::-webkit-outer-spin-button,
+.pageJump::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pageJumpTotal {
+  color: var(--tertiary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .readerStage {
   background: radial-gradient(120% 90% at 50% 0%, #26282e 0%, #101115 60%, #0b0c0f 100%);
   min-height: calc(100vh - 90px);
@@ -1341,6 +1381,18 @@ select:focus {
   .pageLabel {
     min-width: 0;
     padding: 5px 10px;
+  }
+  /* On phones: compact First / [page] / Last — the long label hides, the
+     typed number + total still show */
+  .pageNav {
+    gap: 5px;
+  }
+  .pageNav .pageLabel {
+    display: none;
+  }
+  .pageJump {
+    width: 40px;
+    padding: 6px 4px;
   }
   .topTitle {
     font-size: 15px;

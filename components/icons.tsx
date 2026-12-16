@@ -67,6 +67,24 @@ export function IconChevronDown(p: IconProps) {
   );
 }
 
+export function IconFirst(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M11 17l-5-5 5-5" />
+      <path d="M18 17l-5-5 5-5" />
+    </Svg>
+  );
+}
+
+export function IconLast(p: IconProps) {
+  return (
+    <Svg {...p}>
+      <path d="M13 17l5-5-5-5" />
+      <path d="M6 17l5-5-5-5" />
+    </Svg>
+  );
+}
+
 export function IconLibrary(p: IconProps) {
   return (
     <Svg {...p}>

@@ -75,8 +75,16 @@ export default function AdminApp() {
   const hotRef = useRef<HTMLDivElement | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
 
-  function say(msg: string, isError = false) {
-    setNote(msg);
+  // Pull a readable message out of anything thrown (PostgrestError, Error,
+  // unknown).
+  function message(err: unknown): string {
+    if (err && typeof err === "object" && "message" in err) {
+      return String((err as { message: unknown }).message);
+    }
+    return String(err);
+  }
+
+  function say(msg: string, isError = false) {    setNote(msg);
     setNoteIsError(isError);
     if (msg) {
       setTimeout(() => {
@@ -218,34 +226,40 @@ export default function AdminApp() {
     const maxNow = pages.reduce((m, p) => Math.max(m, p.page_number), 0);
     let done = 0;
     let failed = 0;
-    for (let i = 0; i < images.length; i++) {
-      const f = images[i];
-      setBusyMsg(`Preparing page ${i + 1} of ${images.length}…`);
-      const shrunk = await shrinkImage(f);
-      setBusyMsg(`Uploading page ${i + 1} of ${images.length}…`);
-      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
-      const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
-      const { error: upErr } = await supabase.storage
-        .from(PAGES_BUCKET)
-        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
-      if (upErr) {
-        failed++;
-        continue;
+    try {
+      for (let i = 0; i < images.length; i++) {
+        const f = images[i];
+        setBusyMsg(`Preparing page ${i + 1} of ${images.length}…`);
+        const shrunk = await shrinkImage(f);
+        setBusyMsg(`Uploading page ${i + 1} of ${images.length}…`);
+        const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+        const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
+        const { error: upErr } = await supabase.storage
+          .from(PAGES_BUCKET)
+          .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+        if (upErr) {
+          failed++;
+          continue;
+        }
+        const { error: insErr } = await supabase.from("pages").insert({
+          book_id: activeBook.id,
+          page_number: maxNow + i + 1,
+          image_path: path,
+        });
+        if (insErr) {
+          failed++;
+          await supabase.storage.from(PAGES_BUCKET).remove([path]);
+          continue;
+        }
+        done++;
       }
-      const { error: insErr } = await supabase.from("pages").insert({
-        book_id: activeBook.id,
-        page_number: maxNow + i + 1,
-        image_path: path,
-      });
-      if (insErr) {
-        failed++;
-        await supabase.storage.from(PAGES_BUCKET).remove([path]);
-        continue;
-      }
-      done++;
+    } catch (err) {
+      // Network died mid-upload: stop cleanly instead of hanging forever.
+      say("Upload stopped: " + message(err), true);
+    } finally {
+      setBusyMsg("");
+      e.target.value = "";
     }
-    setBusyMsg("");
-    e.target.value = "";
     await loadActive();
     if (done > 0) {
       logActivity(activeBook.id, {
@@ -273,14 +287,24 @@ export default function AdminApp() {
   }
 
   // ---------- reorder / delete pages ----------
+  // Re-index every page in ONE database request (PostgREST upsert on the
+  // row id = a single INSERT … ON CONFLICT statement). The old version
+  // wrote each page twice in 2×N slow sequential round-trips, so a reader
+  // (or this admin's own refetch) could load a half-renumbered magazine
+  // and look stuck "recreating / reindexing". One request can't be seen
+  // half-done.
   async function renumberAll(bookId: string, ordered: PageRow[]) {
     if (!supabase) return;
-    for (let i = 0; i < ordered.length; i++) {
-      await supabase.from("pages").update({ page_number: i + 1 + 10000 }).eq("id", ordered[i].id);
-    }
-    for (let i = 0; i < ordered.length; i++) {
-      await supabase.from("pages").update({ page_number: i + 1 }).eq("id", ordered[i].id);
-    }
+    if (ordered.length === 0) return;
+    const rows = ordered.map((p, i) => ({
+      id: p.id,
+      book_id: p.book_id || bookId,
+      page_number: i + 1,
+      image_path: p.image_path,
+      created_at: p.created_at,
+    }));
+    const { error } = await supabase.from("pages").upsert(rows);
+    if (error) throw error;
   }
 
   async function movePage(index: number, dir: -1 | 1) {
@@ -291,10 +315,15 @@ export default function AdminApp() {
     ordered[index] = ordered[target];
     ordered[target] = tmp;
     setPages(ordered);
-    if (activeBook) {
-      setBusyMsg("Saving new order…");
+    if (!activeBook) return;
+    setBusyMsg("Saving new order…");
+    try {
       await renumberAll(activeBook.id, ordered);
+      await loadActive();
       setBusyMsg("");
+    } catch (err) {
+      setBusyMsg("");
+      say("Could not save the new order: " + message(err) + " — refreshing.", true);
       await loadActive();
     }
   }
@@ -303,29 +332,35 @@ export default function AdminApp() {
     if (!supabase || !activeBook) return;
     if (!confirm(`Delete page ${page.page_number}? This cannot be undone.`)) return;
     setBusyMsg("Deleting page…");
-    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
-    await supabase.from("pages").delete().eq("id", page.id);
-    const remaining = pages.filter((p) => p.id !== page.id);
-    await renumberAll(activeBook.id, remaining);
-    setBusyMsg("");
-    await loadActive();
-    logActivity(activeBook.id, {
-      actor_id: userId || null,
-      actor_name: profile?.display_name || userEmail,
-      action: "removed_page",
-      object_type: "page",
-      page_number: page.page_number,
-    });
-    notifyMembers(activeBook.id, userId || null, {
-      type: "page_changed",
-      book_id: activeBook.id,
-      book_title: activeBook.title,
-      slug: activeBook.slug,
-      page_number: null,
-      body: `${profile?.display_name || userEmail} removed page ${page.page_number} of "${activeBook.title}".`,
-      link: `/read/${activeBook.slug}`,
-    });
-    say("Page deleted and order fixed.");
+    try {
+      await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+      await supabase.from("pages").delete().eq("id", page.id);
+      const remaining = pages.filter((p) => p.id !== page.id);
+      await renumberAll(activeBook.id, remaining);
+      setBusyMsg("");
+      await loadActive();
+      logActivity(activeBook.id, {
+        actor_id: userId || null,
+        actor_name: profile?.display_name || userEmail,
+        action: "removed_page",
+        object_type: "page",
+        page_number: page.page_number,
+      });
+      notifyMembers(activeBook.id, userId || null, {
+        type: "page_changed",
+        book_id: activeBook.id,
+        book_title: activeBook.title,
+        slug: activeBook.slug,
+        page_number: null,
+        body: `${profile?.display_name || userEmail} removed page ${page.page_number} of "${activeBook.title}".`,
+        link: `/read/${activeBook.slug}`,
+      });
+      say("Page deleted and order fixed.");
+    } catch (err) {
+      setBusyMsg("");
+      say("Could not finish the delete: " + message(err) + " — refreshing.", true);
+      await loadActive();
+    }
   }
 
   // ---------- replace one page's image (keeps its number and order) ----------
@@ -339,48 +374,52 @@ export default function AdminApp() {
       return;
     }
     setBusyMsg(`Preparing new image for page ${page.page_number}…`);
-    const shrunk = await shrinkImage(f);
-    setBusyMsg(`Replacing page ${page.page_number}…`);
-    const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
-    const path = `${activeBook.slug}/${Date.now()}-replace-${page.page_number}-${safe}`;
-    const { error: upErr } = await supabase.storage
-      .from(PAGES_BUCKET)
-      .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
-    if (upErr) {
+    try {
+      const shrunk = await shrinkImage(f);
+      setBusyMsg(`Replacing page ${page.page_number}…`);
+      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+      const path = `${activeBook.slug}/${Date.now()}-replace-${page.page_number}-${safe}`;
+      const { error: upErr } = await supabase.storage
+        .from(PAGES_BUCKET)
+        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+      if (upErr) {
+        say(upErr.message, true);
+        return;
+      }
+      const { error: updErr } = await supabase
+        .from("pages")
+        .update({ image_path: path })
+        .eq("id", page.id);
+      if (updErr) {
+        await supabase.storage.from(PAGES_BUCKET).remove([path]);
+        say(updErr.message, true);
+        return;
+      }
+      await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+      await loadActive();
+      logActivity(activeBook.id, {
+        actor_id: userId || null,
+        actor_name: profile?.display_name || userEmail,
+        action: "replaced",
+        object_type: "page",
+        page_number: page.page_number,
+      });
+      notifyMembers(activeBook.id, userId || null, {
+        type: "page_changed",
+        book_id: activeBook.id,
+        book_title: activeBook.title,
+        slug: activeBook.slug,
+        page_number: page.page_number,
+        body: `${profile?.display_name || userEmail} replaced page ${page.page_number} of "${activeBook.title}".`,
+        link: `/read/${activeBook.slug}?page=${page.page_number}`,
+      });
+      say(`Page ${page.page_number} replaced.`);
+    } catch (err) {
+      say("Could not replace the page: " + message(err) + " — refreshing.", true);
+      await loadActive();
+    } finally {
       setBusyMsg("");
-      say(upErr.message, true);
-      return;
     }
-    const { error: updErr } = await supabase
-      .from("pages")
-      .update({ image_path: path })
-      .eq("id", page.id);
-    if (updErr) {
-      await supabase.storage.from(PAGES_BUCKET).remove([path]);
-      setBusyMsg("");
-      say(updErr.message, true);
-      return;
-    }
-    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
-    setBusyMsg("");
-    await loadActive();
-    logActivity(activeBook.id, {
-      actor_id: userId || null,
-      actor_name: profile?.display_name || userEmail,
-      action: "replaced",
-      object_type: "page",
-      page_number: page.page_number,
-    });
-    notifyMembers(activeBook.id, userId || null, {
-      type: "page_changed",
-      book_id: activeBook.id,
-      book_title: activeBook.title,
-      slug: activeBook.slug,
-      page_number: page.page_number,
-      body: `${profile?.display_name || userEmail} replaced page ${page.page_number} of "${activeBook.title}".`,
-      link: `/read/${activeBook.slug}?page=${page.page_number}`,
-    });
-    say(`Page ${page.page_number} replaced.`);
   }
 
   async function deleteBook() {
@@ -392,18 +431,23 @@ export default function AdminApp() {
     )
       return;
     setBusyMsg("Deleting magazine…");
-    const { data: files } = await supabase.storage.from(PAGES_BUCKET).list(activeBook.slug);
-    if (files && files.length) {
-      await supabase
-        .storage
-        .from(PAGES_BUCKET)
-        .remove(files.map((f) => `${activeBook.slug}/${f.name}`));
+    try {
+      const { data: files } = await supabase.storage.from(PAGES_BUCKET).list(activeBook.slug);
+      if (files && files.length) {
+        await supabase
+          .storage
+          .from(PAGES_BUCKET)
+          .remove(files.map((f) => `${activeBook.slug}/${f.name}`));
+      }
+      await supabase.from("books").delete().eq("id", activeBook.id);
+      setActiveId("");
+      await loadBooks();
+      say("Magazine deleted.");
+    } catch (err) {
+      say("Could not delete the magazine: " + message(err), true);
+    } finally {
+      setBusyMsg("");
     }
-    await supabase.from("books").delete().eq("id", activeBook.id);
-    setActiveId("");
-    setBusyMsg("");
-    await loadBooks();
-    say("Magazine deleted.");
   }
 
   // ---------- links (hotspots) ----------

@@ -1,0 +1,770 @@
+diff --git a/app/globals.css b/app/globals.css
+index b16b764..4a0cb7a 100644
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -417,6 +417,46 @@ select:focus {
+   min-width: 84px;
+   text-align: center;
+ }
++/* First / page indicator / jump box / Last cluster in the reader top bar */
++.pageNav {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++}
++.jumpBox {
++  display: inline-flex;
++  align-items: center;
++  gap: 4px;
++}
++.pageJump {
++  width: 46px;
++  border: none;
++  border-radius: 10px;
++  background: var(--fill);
++  color: var(--label);
++  font-size: 13px;
++  font-weight: 600;
++  font-family: inherit;
++  font-variant-numeric: tabular-nums;
++  text-align: center;
++  padding: 6px 6px;
++}
++.pageJump:focus {
++  outline: 2px solid var(--blue);
++  outline-offset: 0;
++  background: #fff;
++}
++.pageJump::-webkit-outer-spin-button,
++.pageJump::-webkit-inner-spin-button {
++  -webkit-appearance: none;
++  margin: 0;
++}
++.pageJumpTotal {
++  color: var(--tertiary);
++  font-size: 12px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
+ .readerStage {
+   background: radial-gradient(120% 90% at 50% 0%, #26282e 0%, #101115 60%, #0b0c0f 100%);
+   min-height: calc(100vh - 90px);
+@@ -1342,6 +1382,18 @@ select:focus {
+     min-width: 0;
+     padding: 5px 10px;
+   }
++  /* On phones: compact First / [page] / Last — the long label hides, the
++     typed number + total still show */
++  .pageNav {
++    gap: 5px;
++  }
++  .pageNav .pageLabel {
++    display: none;
++  }
++  .pageJump {
++    width: 40px;
++    padding: 6px 4px;
++  }
+   .topTitle {
+     font-size: 15px;
+   }
+diff --git a/components/AdminApp.tsx b/components/AdminApp.tsx
+index 26e5df6..752c635 100644
+--- a/components/AdminApp.tsx
++++ b/components/AdminApp.tsx
+@@ -75,8 +75,16 @@ export default function AdminApp() {
+   const hotRef = useRef<HTMLDivElement | null>(null);
+   const startRef = useRef<{ x: number; y: number } | null>(null);
+ 
+-  function say(msg: string, isError = false) {
+-    setNote(msg);
++  // Pull a readable message out of anything thrown (PostgrestError, Error,
++  // unknown).
++  function message(err: unknown): string {
++    if (err && typeof err === "object" && "message" in err) {
++      return String((err as { message: unknown }).message);
++    }
++    return String(err);
++  }
++
++  function say(msg: string, isError = false) {    setNote(msg);
+     setNoteIsError(isError);
+     if (msg) {
+       setTimeout(() => {
+@@ -218,34 +226,40 @@ export default function AdminApp() {
+     const maxNow = pages.reduce((m, p) => Math.max(m, p.page_number), 0);
+     let done = 0;
+     let failed = 0;
+-    for (let i = 0; i < images.length; i++) {
+-      const f = images[i];
+-      setBusyMsg(`Preparing page ${i + 1} of ${images.length}…`);
+-      const shrunk = await shrinkImage(f);
+-      setBusyMsg(`Uploading page ${i + 1} of ${images.length}…`);
+-      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+-      const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
+-      const { error: upErr } = await supabase.storage
+-        .from(PAGES_BUCKET)
+-        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+-      if (upErr) {
+-        failed++;
+-        continue;
+-      }
+-      const { error: insErr } = await supabase.from("pages").insert({
+-        book_id: activeBook.id,
+-        page_number: maxNow + i + 1,
+-        image_path: path,
+-      });
+-      if (insErr) {
+-        failed++;
+-        await supabase.storage.from(PAGES_BUCKET).remove([path]);
+-        continue;
++    try {
++      for (let i = 0; i < images.length; i++) {
++        const f = images[i];
++        setBusyMsg(`Preparing page ${i + 1} of ${images.length}…`);
++        const shrunk = await shrinkImage(f);
++        setBusyMsg(`Uploading page ${i + 1} of ${images.length}…`);
++        const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
++        const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
++        const { error: upErr } = await supabase.storage
++          .from(PAGES_BUCKET)
++          .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
++        if (upErr) {
++          failed++;
++          continue;
++        }
++        const { error: insErr } = await supabase.from("pages").insert({
++          book_id: activeBook.id,
++          page_number: maxNow + i + 1,
++          image_path: path,
++        });
++        if (insErr) {
++          failed++;
++          await supabase.storage.from(PAGES_BUCKET).remove([path]);
++          continue;
++        }
++        done++;
+       }
+-      done++;
++    } catch (err) {
++      // Network died mid-upload: stop cleanly instead of hanging forever.
++      say("Upload stopped: " + message(err), true);
++    } finally {
++      setBusyMsg("");
++      e.target.value = "";
+     }
+-    setBusyMsg("");
+-    e.target.value = "";
+     await loadActive();
+     if (done > 0) {
+       logActivity(activeBook.id, {
+@@ -273,14 +287,24 @@ export default function AdminApp() {
+   }
+ 
+   // ---------- reorder / delete pages ----------
++  // Re-index every page in ONE database request (PostgREST upsert on the
++  // row id = a single INSERT … ON CONFLICT statement). The old version
++  // wrote each page twice in 2×N slow sequential round-trips, so a reader
++  // (or this admin's own refetch) could load a half-renumbered magazine
++  // and look stuck "recreating / reindexing". One request can't be seen
++  // half-done.
+   async function renumberAll(bookId: string, ordered: PageRow[]) {
+     if (!supabase) return;
+-    for (let i = 0; i < ordered.length; i++) {
+-      await supabase.from("pages").update({ page_number: i + 1 + 10000 }).eq("id", ordered[i].id);
+-    }
+-    for (let i = 0; i < ordered.length; i++) {
+-      await supabase.from("pages").update({ page_number: i + 1 }).eq("id", ordered[i].id);
+-    }
++    if (ordered.length === 0) return;
++    const rows = ordered.map((p, i) => ({
++      id: p.id,
++      book_id: p.book_id || bookId,
++      page_number: i + 1,
++      image_path: p.image_path,
++      created_at: p.created_at,
++    }));
++    const { error } = await supabase.from("pages").upsert(rows);
++    if (error) throw error;
+   }
+ 
+   async function movePage(index: number, dir: -1 | 1) {
+@@ -291,10 +315,15 @@ export default function AdminApp() {
+     ordered[index] = ordered[target];
+     ordered[target] = tmp;
+     setPages(ordered);
+-    if (activeBook) {
+-      setBusyMsg("Saving new order…");
++    if (!activeBook) return;
++    setBusyMsg("Saving new order…");
++    try {
+       await renumberAll(activeBook.id, ordered);
++      await loadActive();
+       setBusyMsg("");
++    } catch (err) {
++      setBusyMsg("");
++      say("Could not save the new order: " + message(err) + " — refreshing.", true);
+       await loadActive();
+     }
+   }
+@@ -303,29 +332,35 @@ export default function AdminApp() {
+     if (!supabase || !activeBook) return;
+     if (!confirm(`Delete page ${page.page_number}? This cannot be undone.`)) return;
+     setBusyMsg("Deleting page…");
+-    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+-    await supabase.from("pages").delete().eq("id", page.id);
+-    const remaining = pages.filter((p) => p.id !== page.id);
+-    await renumberAll(activeBook.id, remaining);
+-    setBusyMsg("");
+-    await loadActive();
+-    logActivity(activeBook.id, {
+-      actor_id: userId || null,
+-      actor_name: profile?.display_name || userEmail,
+-      action: "removed_page",
+-      object_type: "page",
+-      page_number: page.page_number,
+-    });
+-    notifyMembers(activeBook.id, userId || null, {
+-      type: "page_changed",
+-      book_id: activeBook.id,
+-      book_title: activeBook.title,
+-      slug: activeBook.slug,
+-      page_number: null,
+-      body: `${profile?.display_name || userEmail} removed page ${page.page_number} of "${activeBook.title}".`,
+-      link: `/read/${activeBook.slug}`,
+-    });
+-    say("Page deleted and order fixed.");
++    try {
++      await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
++      await supabase.from("pages").delete().eq("id", page.id);
++      const remaining = pages.filter((p) => p.id !== page.id);
++      await renumberAll(activeBook.id, remaining);
++      setBusyMsg("");
++      await loadActive();
++      logActivity(activeBook.id, {
++        actor_id: userId || null,
++        actor_name: profile?.display_name || userEmail,
++        action: "removed_page",
++        object_type: "page",
++        page_number: page.page_number,
++      });
++      notifyMembers(activeBook.id, userId || null, {
++        type: "page_changed",
++        book_id: activeBook.id,
++        book_title: activeBook.title,
++        slug: activeBook.slug,
++        page_number: null,
++        body: `${profile?.display_name || userEmail} removed page ${page.page_number} of "${activeBook.title}".`,
++        link: `/read/${activeBook.slug}`,
++      });
++      say("Page deleted and order fixed.");
++    } catch (err) {
++      setBusyMsg("");
++      say("Could not finish the delete: " + message(err) + " — refreshing.", true);
++      await loadActive();
++    }
+   }
+ 
+   // ---------- replace one page's image (keeps its number and order) ----------
+@@ -339,48 +374,52 @@ export default function AdminApp() {
+       return;
+     }
+     setBusyMsg(`Preparing new image for page ${page.page_number}…`);
+-    const shrunk = await shrinkImage(f);
+-    setBusyMsg(`Replacing page ${page.page_number}…`);
+-    const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+-    const path = `${activeBook.slug}/${Date.now()}-replace-${page.page_number}-${safe}`;
+-    const { error: upErr } = await supabase.storage
+-      .from(PAGES_BUCKET)
+-      .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+-    if (upErr) {
+-      setBusyMsg("");
+-      say(upErr.message, true);
+-      return;
+-    }
+-    const { error: updErr } = await supabase
+-      .from("pages")
+-      .update({ image_path: path })
+-      .eq("id", page.id);
+-    if (updErr) {
+-      await supabase.storage.from(PAGES_BUCKET).remove([path]);
++    try {
++      const shrunk = await shrinkImage(f);
++      setBusyMsg(`Replacing page ${page.page_number}…`);
++      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
++      const path = `${activeBook.slug}/${Date.now()}-replace-${page.page_number}-${safe}`;
++      const { error: upErr } = await supabase.storage
++        .from(PAGES_BUCKET)
++        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
++      if (upErr) {
++        say(upErr.message, true);
++        return;
++      }
++      const { error: updErr } = await supabase
++        .from("pages")
++        .update({ image_path: path })
++        .eq("id", page.id);
++      if (updErr) {
++        await supabase.storage.from(PAGES_BUCKET).remove([path]);
++        say(updErr.message, true);
++        return;
++      }
++      await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
++      await loadActive();
++      logActivity(activeBook.id, {
++        actor_id: userId || null,
++        actor_name: profile?.display_name || userEmail,
++        action: "replaced",
++        object_type: "page",
++        page_number: page.page_number,
++      });
++      notifyMembers(activeBook.id, userId || null, {
++        type: "page_changed",
++        book_id: activeBook.id,
++        book_title: activeBook.title,
++        slug: activeBook.slug,
++        page_number: page.page_number,
++        body: `${profile?.display_name || userEmail} replaced page ${page.page_number} of "${activeBook.title}".`,
++        link: `/read/${activeBook.slug}?page=${page.page_number}`,
++      });
++      say(`Page ${page.page_number} replaced.`);
++    } catch (err) {
++      say("Could not replace the page: " + message(err) + " — refreshing.", true);
++      await loadActive();
++    } finally {
+       setBusyMsg("");
+-      say(updErr.message, true);
+-      return;
+     }
+-    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+-    setBusyMsg("");
+-    await loadActive();
+-    logActivity(activeBook.id, {
+-      actor_id: userId || null,
+-      actor_name: profile?.display_name || userEmail,
+-      action: "replaced",
+-      object_type: "page",
+-      page_number: page.page_number,
+-    });
+-    notifyMembers(activeBook.id, userId || null, {
+-      type: "page_changed",
+-      book_id: activeBook.id,
+-      book_title: activeBook.title,
+-      slug: activeBook.slug,
+-      page_number: page.page_number,
+-      body: `${profile?.display_name || userEmail} replaced page ${page.page_number} of "${activeBook.title}".`,
+-      link: `/read/${activeBook.slug}?page=${page.page_number}`,
+-    });
+-    say(`Page ${page.page_number} replaced.`);
+   }
+ 
+   async function deleteBook() {
+@@ -392,18 +431,23 @@ export default function AdminApp() {
+     )
+       return;
+     setBusyMsg("Deleting magazine…");
+-    const { data: files } = await supabase.storage.from(PAGES_BUCKET).list(activeBook.slug);
+-    if (files && files.length) {
+-      await supabase
+-        .storage
+-        .from(PAGES_BUCKET)
+-        .remove(files.map((f) => `${activeBook.slug}/${f.name}`));
++    try {
++      const { data: files } = await supabase.storage.from(PAGES_BUCKET).list(activeBook.slug);
++      if (files && files.length) {
++        await supabase
++          .storage
++          .from(PAGES_BUCKET)
++          .remove(files.map((f) => `${activeBook.slug}/${f.name}`));
++      }
++      await supabase.from("books").delete().eq("id", activeBook.id);
++      setActiveId("");
++      await loadBooks();
++      say("Magazine deleted.");
++    } catch (err) {
++      say("Could not delete the magazine: " + message(err), true);
++    } finally {
++      setBusyMsg("");
+     }
+-    await supabase.from("books").delete().eq("id", activeBook.id);
+-    setActiveId("");
+-    setBusyMsg("");
+-    await loadBooks();
+-    say("Magazine deleted.");
+   }
+ 
+   // ---------- links (hotspots) ----------
+diff --git a/components/Reader.tsx b/components/Reader.tsx
+index 014c5cd..b0cb110 100644
+--- a/components/Reader.tsx
++++ b/components/Reader.tsx
+@@ -15,6 +15,8 @@ import {
+   IconChevronRight,
+   IconChat,
+   IconClose,
++  IconFirst,
++  IconLast,
+   IconLibrary,
+   IconPeople,
+ } from "./icons";
+@@ -83,6 +85,9 @@ export default function Reader({ slug }: { slug: string }) {
+   const [commentMode, setCommentMode] = useState(false);
+   const [toast, setToast] = useState("");
+   const [pageLabel, setPageLabel] = useState("");
++  // Jump-to-page box: holds what the user types; kept in sync with the
++  // current view otherwise.
++  const [jumpPage, setJumpPage] = useState("");
+   const [showLogin, setShowLogin] = useState(false);
+   const [welcomeBack, setWelcomeBack] = useState<number | null>(null);
+   const [composer, setComposer] = useState<ComposerState | null>(null);
+@@ -121,6 +126,7 @@ export default function Reader({ slug }: { slug: string }) {
+   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+   const targetPageRef = useRef(0);
+   const commentsChanRef = useRef<RealtimeChannel | null>(null);
++  const pagesChanRef = useRef<RealtimeChannel | null>(null);
+ 
+   function showToast(msg: string) {
+     setToast(msg);
+@@ -267,6 +273,31 @@ export default function Reader({ slug }: { slug: string }) {
+     else f.turn("next");
+   }
+ 
++  // Jump straight to a page (First/Last buttons, the jump box, deep links).
++  function goToPage(n: number) {
++    if (!initedRef.current || !flipRef.current || !window.jQuery) return;
++    const total = pagesRef.current.length;
++    if (total === 0) return;
++    const t = Math.max(1, Math.min(total, Math.floor(n)));
++    try {
++      window.jQuery(flipRef.current).turn("page", t);
++    } catch {
++      /* ignore */
++    }
++  }
++
++  // Enter pressed in the jump box: flip to the typed page.
++  function submitJump() {
++    const n = parseInt(jumpPage, 10);
++    if (!n || Number.isNaN(n)) {
++      setJumpPage(viewPages[0] ? String(viewPages[0]) : "");
++      return;
++    }
++    goToPage(n);
++    setJumpPage(String(Math.max(1, Math.min(pageCount || n, n))));
++    (document.activeElement as HTMLElement | null)?.blur?.();
++  }
++
+   // Make a comment pin pulse so the reader can spot it (used when jumping
+   // here from the team panel).
+   function blinkPin(commentId: string, delay = 0) {
+@@ -318,6 +349,11 @@ export default function Reader({ slug }: { slug: string }) {
+     (v) => v.editing_page && viewPages.includes(v.editing_page)
+   );
+ 
++  // Keep the jump box showing the first page of the visible spread.
++  useEffect(() => {
++    setJumpPage(viewPages[0] ? String(viewPages[0]) : "");
++  }, [viewPages]);
++
+   // -------- rebuild overlays whenever data or mode changes --------
+   useEffect(() => {
+     if (initedRef.current && rebuildRef.current) rebuildRef.current();
+@@ -506,7 +542,7 @@ export default function Reader({ slug }: { slug: string }) {
+       });
+     }
+ 
+-    function buildAndInit(aspect: number) {
++    function buildAndInit(aspect: number, startAt = 0) {
+       if (cancelled || !window.jQuery || !flipRef.current) return;
+       aspectRef.current = aspect;
+       const pages = pagesRef.current;
+@@ -553,9 +589,12 @@ export default function Reader({ slug }: { slug: string }) {
+       ensureNear();
+       setPhase("ready");
+ 
+-      // Deep link (?page=N from a notification or activity item): jump now.
+-      if (targetPageRef.current > 1) {
+-        const t = Math.min(targetPageRef.current, Math.max(1, pages.length));
++      // Where to open: startAt (live rebuild keeps the reader's spot), else
++      // the deep-link page (?page=N from a notification), else page 1.
++      const startPage =
++        startAt || (targetPageRef.current > 1 ? targetPageRef.current : 0);
++      if (startPage > 1) {
++        const t = Math.min(startPage, Math.max(1, pages.length));
+         setTimeout(() => {
+           try {
+             window.jQuery(flipRef.current!).turn("page", t);
+@@ -566,6 +605,103 @@ export default function Reader({ slug }: { slug: string }) {
+       }
+     }
+ 
++    // ---- live self-heal ----
++    // When the admin uploads, replaces, swaps or deletes pages (or edits
++    // link hotspots), refresh this reader WITHOUT a reload and keep the
++    // reader on their current page. This is what used to leave a magazine
++    // stuck "recreating/reindexing": mid-renumber data never refreshed.
++    let rebuilding = false;
++    let rebuildQueued = false;
++
++    function rebuildBook() {
++      if (!window.jQuery || !flipRef.current) return;
++      let keepAt = 1;
++      try {
++        const view: number[] = window.jQuery(flipRef.current).turn("view");
++        const vis = view.filter((n: number) => n > 0);
++        if (vis.length) keepAt = Math.min(...vis);
++      } catch {
++        /* ignore */
++      }
++      initedRef.current = false;
++      try {
++        window.jQuery(flipRef.current).turn("destroy");
++      } catch {
++        /* ignore */
++      }
++      flipRef.current.innerHTML = "";
++      loadedRef.current.clear();
++      busyCountRef.current = 0;
++      setBusyImages(0);
++      buildAndInit(aspectRef.current, keepAt);
++    }
++
++    async function refreshBook() {
++      if (!supabase || cancelled || !bookIdRef.current) return;
++      if (rebuilding) {
++        rebuildQueued = true;
++        return;
++      }
++      rebuilding = true;
++      try {
++        const [{ data: pgs }, { data: lks }] = await Promise.all([
++          supabase
++            .from("pages")
++            .select("*")
++            .eq("book_id", bookIdRef.current)
++            .order("page_number", { ascending: true }),
++          supabase.from("links").select("*").eq("book_id", bookIdRef.current),
++        ]);
++        if (cancelled) return;
++        const newPages = (pgs as PageRow[]) || [];
++        const newLinks = (lks as LinkRow[]) || [];
++        const pageSig = JSON.stringify(
++          newPages.map((p) => [p.id, p.page_number, p.image_path])
++        );
++        const oldPageSig = JSON.stringify(
++          pagesRef.current.map((p) => [p.id, p.page_number, p.image_path])
++        );
++        const linkSig = JSON.stringify(
++          newLinks.map((l) => [l.id, l.page_number, l.url, l.x, l.y, l.w, l.h, l.label])
++        );
++        const oldLinkSig = JSON.stringify(
++          linksRef.current.map((l) => [l.id, l.page_number, l.url, l.x, l.y, l.w, l.h, l.label])
++        );
++        if (pageSig === oldPageSig && linkSig === oldLinkSig) return;
++        if (newPages.length === 0) {
++          setErrMsg(
++            "This magazine has no pages anymore (they were removed in the Admin area)."
++          );
++          setPhase("error");
++          return;
++        }
++        pagesRef.current = newPages;
++        linksRef.current = newLinks;
++        setPageCount(newPages.length);
++        setLinks(newLinks);
++        if (initedRef.current) rebuildBook();
++      } catch {
++        /* transient network error — the next change retries */
++      } finally {
++        rebuilding = false;
++        if (rebuildQueued && !cancelled) {
++          rebuildQueued = false;
++          scheduleBookRefresh();
++        }
++      }
++    }
++
++    let refreshTimer: number | null = null;
++    function scheduleBookRefresh() {
++      // Debounce: one admin action fires several realtime events at once;
++      // refresh once, after things have settled.
++      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
++      refreshTimer = window.setTimeout(() => {
++        refreshTimer = null;
++        refreshBook();
++      }, 700);
++    }
++
+     async function boot() {
+       if (!supabase) {
+         setErrMsg(
+@@ -641,6 +777,37 @@ export default function Reader({ slug }: { slug: string }) {
+         )
+         .subscribe();
+ 
++      // Live pages/links: the book refreshes itself when the admin changes
++      // it, instead of showing stale pages until a manual reload.
++      pagesChanRef.current = supabase
++        .channel(`book:${bookRow.id}:pages`)
++        .on(
++          "postgres_changes",
++          { event: "*", schema: "public", table: "pages", filter: `book_id=eq.${bookRow.id}` },
++          () => scheduleBookRefresh()
++        )
++        .on(
++          "postgres_changes",
++          { event: "*", schema: "public", table: "links", filter: `book_id=eq.${bookRow.id}` },
++          () => scheduleBookRefresh()
++        )
++        .subscribe();
++
++      // Warm the connection to the storage host so the first images start
++      // downloading sooner.
++      try {
++        const origin = new URL(imgUrl("x")).origin;
++        if (!document.querySelector(`link[rel="preconnect"][href="${origin}"]`)) {
++          const pre = document.createElement("link");
++          pre.rel = "preconnect";
++          pre.href = origin;
++          pre.crossOrigin = "";
++          document.head.appendChild(pre);
++        }
++      } catch {
++        /* ignore */
++      }
++
+       if (sess?.user) {
+         ensureProfile(sess.user.id, sess.user.email || null).then((p) => {
+           if (!cancelled) setProfile(p);
+@@ -689,6 +856,31 @@ export default function Reader({ slug }: { slug: string }) {
+         /* page shimmer shows the error instead */
+       };
+       first.src = imgUrl(pages[0].image_path);
++
++      // Idle warm-up: quietly fetch a few pages beyond the ensureNear()
++      // window while the reader looks at the cover, so fast flippers never
++      // wait on a download.
++      const warm = () => {
++        if (cancelled || !initedRef.current || !flipRef.current || !window.jQuery) return;
++        try {
++          const view: number[] = window.jQuery(flipRef.current).turn("view");
++          const vis = view.filter((n: number) => n > 0);
++          if (!vis.length) return;
++          const from = Math.max(...vis) + 4;
++          const to = Math.min(pagesRef.current.length, Math.max(...vis) + 8);
++          for (let n = from; n <= to; n++) applyImage(n);
++        } catch {
++          /* ignore */
++        }
++      };
++      const w = window as unknown as {
++        requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number;
++      };
++      if (typeof w.requestIdleCallback === "function") {
++        w.requestIdleCallback(warm, { timeout: 4000 });
++      } else {
++        window.setTimeout(warm, 1500);
++      }
+     }
+ 
+     function onResize() {
+@@ -754,6 +946,10 @@ export default function Reader({ slug }: { slug: string }) {
+       document.removeEventListener("keydown", onKey);
+       flipEl?.removeEventListener("click", onClick);
+       if (unsub) unsub();
++      if (refreshTimer !== null) {
++        window.clearTimeout(refreshTimer);
++        refreshTimer = null;
++      }
+       if (commentsChanRef.current && supabase) {
+         try {
+           supabase.removeChannel(commentsChanRef.current);
+@@ -762,6 +958,14 @@ export default function Reader({ slug }: { slug: string }) {
+         }
+         commentsChanRef.current = null;
+       }
++      if (pagesChanRef.current && supabase) {
++        try {
++          supabase.removeChannel(pagesChanRef.current);
++        } catch {
++          /* ignore */
++        }
++        pagesChanRef.current = null;
++      }
+       if (initedRef.current && flipRef.current && window.jQuery) {
+         try {
+           window.jQuery(flipRef.current).turn("destroy").empty();
+@@ -813,7 +1017,43 @@ export default function Reader({ slug }: { slug: string }) {
+         </div>
+         <div className="topTitle">{book?.title}</div>
+         <div className="topActions">
+-          <span className="pageLabel">{pageLabel}</span>
++          <span className="pageNav">
++            <button
++              className="btn"
++              title="First page"
++              aria-label="First page"
++              disabled={!pageCount}
++              onClick={() => goToPage(1)}
++            >
++              <IconFirst />
++            </button>
++            <span className="pageLabel">{pageLabel}</span>
++            <span className="jumpBox">
++              <input
++                className="pageJump"
++                inputMode="numeric"
++                pattern="[0-9]*"
++                value={jumpPage}
++                onChange={(e) => setJumpPage(e.target.value.replace(/[^\d]/g, ""))}
++                onKeyDown={(e) => {
++                  if (e.key === "Enter") submitJump();
++                }}
++                onBlur={() => setJumpPage(viewPages[0] ? String(viewPages[0]) : "")}
++                title="Type a page number and press Enter"
++                aria-label="Jump to page"
++              />
++              {pageCount > 0 && <span className="pageJumpTotal hideSm">/ {pageCount}</span>}
++            </span>
++            <button
++              className="btn"
++              title="Last page"
++              aria-label="Last page"
++              disabled={!pageCount}
++              onClick={() => goToPage(pageCount)}
++            >
++              <IconLast />
++            </button>
++          </span>
+           <button className="btn" aria-label="Previous page" onClick={() => prevNext(-1)}>
+             <IconChevronLeft />
+             <span className="hideSm">Prev</span>
+diff --git a/components/icons.tsx b/components/icons.tsx
+index 61b806c..0ebfdc0 100644
+--- a/components/icons.tsx
++++ b/components/icons.tsx
+@@ -67,6 +67,24 @@ export function IconChevronDown(p: IconProps) {
+   );
+ }
+ 
++export function IconFirst(p: IconProps) {
++  return (
++    <Svg {...p}>
++      <path d="M11 17l-5-5 5-5" />
++      <path d="M18 17l-5-5 5-5" />
++    </Svg>
++  );
++}
++
++export function IconLast(p: IconProps) {
++  return (
++    <Svg {...p}>
++      <path d="M13 17l5-5-5-5" />
++      <path d="M6 17l5-5-5-5" />
++    </Svg>
++  );
++}
++
+ export function IconLibrary(p: IconProps) {
+   return (
+     <Svg {...p}>

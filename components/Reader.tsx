@@ -15,6 +15,8 @@ import {
   IconChevronRight,
   IconChat,
   IconClose,
+  IconFirst,
+  IconLast,
   IconLibrary,
   IconPeople,
 } from "./icons";
@@ -83,6 +85,9 @@ export default function Reader({ slug }: { slug: string }) {
   const [commentMode, setCommentMode] = useState(false);
   const [toast, setToast] = useState("");
   const [pageLabel, setPageLabel] = useState("");
+  // Jump-to-page box: holds what the user types; kept in sync with the
+  // current view otherwise.
+  const [jumpPage, setJumpPage] = useState("");
   const [showLogin, setShowLogin] = useState(false);
   const [welcomeBack, setWelcomeBack] = useState<number | null>(null);
   const [composer, setComposer] = useState<ComposerState | null>(null);
@@ -121,6 +126,7 @@ export default function Reader({ slug }: { slug: string }) {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const targetPageRef = useRef(0);
   const commentsChanRef = useRef<RealtimeChannel | null>(null);
+  const pagesChanRef = useRef<RealtimeChannel | null>(null);
 
   function showToast(msg: string) {
     setToast(msg);
@@ -267,6 +273,31 @@ export default function Reader({ slug }: { slug: string }) {
     else f.turn("next");
   }
 
+  // Jump straight to a page (First/Last buttons, the jump box, deep links).
+  function goToPage(n: number) {
+    if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+    const total = pagesRef.current.length;
+    if (total === 0) return;
+    const t = Math.max(1, Math.min(total, Math.floor(n)));
+    try {
+      window.jQuery(flipRef.current).turn("page", t);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // Enter pressed in the jump box: flip to the typed page.
+  function submitJump() {
+    const n = parseInt(jumpPage, 10);
+    if (!n || Number.isNaN(n)) {
+      setJumpPage(viewPages[0] ? String(viewPages[0]) : "");
+      return;
+    }
+    goToPage(n);
+    setJumpPage(String(Math.max(1, Math.min(pageCount || n, n))));
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+
   // Make a comment pin pulse so the reader can spot it (used when jumping
   // here from the team panel).
   function blinkPin(commentId: string, delay = 0) {
@@ -317,6 +348,11 @@ export default function Reader({ slug }: { slug: string }) {
   const editingHere = presenceList.filter(
     (v) => v.editing_page && viewPages.includes(v.editing_page)
   );
+
+  // Keep the jump box showing the first page of the visible spread.
+  useEffect(() => {
+    setJumpPage(viewPages[0] ? String(viewPages[0]) : "");
+  }, [viewPages]);
 
   // -------- rebuild overlays whenever data or mode changes --------
   useEffect(() => {
@@ -506,7 +542,7 @@ export default function Reader({ slug }: { slug: string }) {
       });
     }
 
-    function buildAndInit(aspect: number) {
+    function buildAndInit(aspect: number, startAt = 0) {
       if (cancelled || !window.jQuery || !flipRef.current) return;
       aspectRef.current = aspect;
       const pages = pagesRef.current;
@@ -553,9 +589,12 @@ export default function Reader({ slug }: { slug: string }) {
       ensureNear();
       setPhase("ready");
 
-      // Deep link (?page=N from a notification or activity item): jump now.
-      if (targetPageRef.current > 1) {
-        const t = Math.min(targetPageRef.current, Math.max(1, pages.length));
+      // Where to open: startAt (live rebuild keeps the reader's spot), else
+      // the deep-link page (?page=N from a notification), else page 1.
+      const startPage =
+        startAt || (targetPageRef.current > 1 ? targetPageRef.current : 0);
+      if (startPage > 1) {
+        const t = Math.min(startPage, Math.max(1, pages.length));
         setTimeout(() => {
           try {
             window.jQuery(flipRef.current!).turn("page", t);
@@ -564,6 +603,103 @@ export default function Reader({ slug }: { slug: string }) {
           }
         }, 80);
       }
+    }
+
+    // ---- live self-heal ----
+    // When the admin uploads, replaces, swaps or deletes pages (or edits
+    // link hotspots), refresh this reader WITHOUT a reload and keep the
+    // reader on their current page. This is what used to leave a magazine
+    // stuck "recreating/reindexing": mid-renumber data never refreshed.
+    let rebuilding = false;
+    let rebuildQueued = false;
+
+    function rebuildBook() {
+      if (!window.jQuery || !flipRef.current) return;
+      let keepAt = 1;
+      try {
+        const view: number[] = window.jQuery(flipRef.current).turn("view");
+        const vis = view.filter((n: number) => n > 0);
+        if (vis.length) keepAt = Math.min(...vis);
+      } catch {
+        /* ignore */
+      }
+      initedRef.current = false;
+      try {
+        window.jQuery(flipRef.current).turn("destroy");
+      } catch {
+        /* ignore */
+      }
+      flipRef.current.innerHTML = "";
+      loadedRef.current.clear();
+      busyCountRef.current = 0;
+      setBusyImages(0);
+      buildAndInit(aspectRef.current, keepAt);
+    }
+
+    async function refreshBook() {
+      if (!supabase || cancelled || !bookIdRef.current) return;
+      if (rebuilding) {
+        rebuildQueued = true;
+        return;
+      }
+      rebuilding = true;
+      try {
+        const [{ data: pgs }, { data: lks }] = await Promise.all([
+          supabase
+            .from("pages")
+            .select("*")
+            .eq("book_id", bookIdRef.current)
+            .order("page_number", { ascending: true }),
+          supabase.from("links").select("*").eq("book_id", bookIdRef.current),
+        ]);
+        if (cancelled) return;
+        const newPages = (pgs as PageRow[]) || [];
+        const newLinks = (lks as LinkRow[]) || [];
+        const pageSig = JSON.stringify(
+          newPages.map((p) => [p.id, p.page_number, p.image_path])
+        );
+        const oldPageSig = JSON.stringify(
+          pagesRef.current.map((p) => [p.id, p.page_number, p.image_path])
+        );
+        const linkSig = JSON.stringify(
+          newLinks.map((l) => [l.id, l.page_number, l.url, l.x, l.y, l.w, l.h, l.label])
+        );
+        const oldLinkSig = JSON.stringify(
+          linksRef.current.map((l) => [l.id, l.page_number, l.url, l.x, l.y, l.w, l.h, l.label])
+        );
+        if (pageSig === oldPageSig && linkSig === oldLinkSig) return;
+        if (newPages.length === 0) {
+          setErrMsg(
+            "This magazine has no pages anymore (they were removed in the Admin area)."
+          );
+          setPhase("error");
+          return;
+        }
+        pagesRef.current = newPages;
+        linksRef.current = newLinks;
+        setPageCount(newPages.length);
+        setLinks(newLinks);
+        if (initedRef.current) rebuildBook();
+      } catch {
+        /* transient network error — the next change retries */
+      } finally {
+        rebuilding = false;
+        if (rebuildQueued && !cancelled) {
+          rebuildQueued = false;
+          scheduleBookRefresh();
+        }
+      }
+    }
+
+    let refreshTimer: number | null = null;
+    function scheduleBookRefresh() {
+      // Debounce: one admin action fires several realtime events at once;
+      // refresh once, after things have settled.
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        refreshBook();
+      }, 700);
     }
 
     async function boot() {
@@ -641,6 +777,37 @@ export default function Reader({ slug }: { slug: string }) {
         )
         .subscribe();
 
+      // Live pages/links: the book refreshes itself when the admin changes
+      // it, instead of showing stale pages until a manual reload.
+      pagesChanRef.current = supabase
+        .channel(`book:${bookRow.id}:pages`)
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "pages", filter: `book_id=eq.${bookRow.id}` },
+          () => scheduleBookRefresh()
+        )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "links", filter: `book_id=eq.${bookRow.id}` },
+          () => scheduleBookRefresh()
+        )
+        .subscribe();
+
+      // Warm the connection to the storage host so the first images start
+      // downloading sooner.
+      try {
+        const origin = new URL(imgUrl("x")).origin;
+        if (!document.querySelector(`link[rel="preconnect"][href="${origin}"]`)) {
+          const pre = document.createElement("link");
+          pre.rel = "preconnect";
+          pre.href = origin;
+          pre.crossOrigin = "";
+          document.head.appendChild(pre);
+        }
+      } catch {
+        /* ignore */
+      }
+
       if (sess?.user) {
         ensureProfile(sess.user.id, sess.user.email || null).then((p) => {
           if (!cancelled) setProfile(p);
@@ -689,6 +856,31 @@ export default function Reader({ slug }: { slug: string }) {
         /* page shimmer shows the error instead */
       };
       first.src = imgUrl(pages[0].image_path);
+
+      // Idle warm-up: quietly fetch a few pages beyond the ensureNear()
+      // window while the reader looks at the cover, so fast flippers never
+      // wait on a download.
+      const warm = () => {
+        if (cancelled || !initedRef.current || !flipRef.current || !window.jQuery) return;
+        try {
+          const view: number[] = window.jQuery(flipRef.current).turn("view");
+          const vis = view.filter((n: number) => n > 0);
+          if (!vis.length) return;
+          const from = Math.max(...vis) + 4;
+          const to = Math.min(pagesRef.current.length, Math.max(...vis) + 8);
+          for (let n = from; n <= to; n++) applyImage(n);
+        } catch {
+          /* ignore */
+        }
+      };
+      const w = window as unknown as {
+        requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number;
+      };
+      if (typeof w.requestIdleCallback === "function") {
+        w.requestIdleCallback(warm, { timeout: 4000 });
+      } else {
+        window.setTimeout(warm, 1500);
+      }
     }
 
     function onResize() {
@@ -754,6 +946,10 @@ export default function Reader({ slug }: { slug: string }) {
       document.removeEventListener("keydown", onKey);
       flipEl?.removeEventListener("click", onClick);
       if (unsub) unsub();
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
       if (commentsChanRef.current && supabase) {
         try {
           supabase.removeChannel(commentsChanRef.current);
@@ -761,6 +957,14 @@ export default function Reader({ slug }: { slug: string }) {
           /* ignore */
         }
         commentsChanRef.current = null;
+      }
+      if (pagesChanRef.current && supabase) {
+        try {
+          supabase.removeChannel(pagesChanRef.current);
+        } catch {
+          /* ignore */
+        }
+        pagesChanRef.current = null;
       }
       if (initedRef.current && flipRef.current && window.jQuery) {
         try {
@@ -813,7 +1017,43 @@ export default function Reader({ slug }: { slug: string }) {
         </div>
         <div className="topTitle">{book?.title}</div>
         <div className="topActions">
-          <span className="pageLabel">{pageLabel}</span>
+          <span className="pageNav">
+            <button
+              className="btn"
+              title="First page"
+              aria-label="First page"
+              disabled={!pageCount}
+              onClick={() => goToPage(1)}
+            >
+              <IconFirst />
+            </button>
+            <span className="pageLabel">{pageLabel}</span>
+            <span className="jumpBox">
+              <input
+                className="pageJump"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={jumpPage}
+                onChange={(e) => setJumpPage(e.target.value.replace(/[^\d]/g, ""))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") submitJump();
+                }}
+                onBlur={() => setJumpPage(viewPages[0] ? String(viewPages[0]) : "")}
+                title="Type a page number and press Enter"
+                aria-label="Jump to page"
+              />
+              {pageCount > 0 && <span className="pageJumpTotal hideSm">/ {pageCount}</span>}
+            </span>
+            <button
+              className="btn"
+              title="Last page"
+              aria-label="Last page"
+              disabled={!pageCount}
+              onClick={() => goToPage(pageCount)}
+            >
+              <IconLast />
+            </button>
+          </span>
           <button className="btn" aria-label="Previous page" onClick={() => prevNext(-1)}>
             <IconChevronLeft />
             <span className="hideSm">Prev</span>
