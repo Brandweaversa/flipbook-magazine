@@ -464,6 +464,66 @@ select:focus {
   align-items: center;
   justify-content: center;
   padding: 26px 12px 44px;
+  position: relative;
+  overflow: hidden;
+}
+/* Zoom / pan / reset view. At 100% the transform is empty, so turn.js
+   behaves exactly as before; zoomed, a shield takes over the gestures. */
+.zoomLayer {
+  transform-origin: center center;
+  will-change: transform;
+}
+.panShield {
+  position: absolute;
+  inset: 0;
+  display: none;
+  z-index: 4;
+  touch-action: none;
+}
+.readerStage.zoomed .panShield {
+  display: block;
+  cursor: grab;
+}
+.readerStage.zoomed .panShield:active {
+  cursor: grabbing;
+}
+.zoomCluster {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(24, 25, 29, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 4px 8px;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.zoomCluster .btn {
+  background: transparent;
+  border: none;
+  color: #d6dae2;
+  box-shadow: none;
+}
+.zoomCluster .btn:disabled {
+  opacity: 0.4;
+}
+.zoomPct {
+  color: #e8ebf0;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 40px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.zoomSep {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 6px;
 }
 #flipbook {
   position: relative;
@@ -1393,6 +1453,26 @@ select:focus {
   .pageJump {
     width: 40px;
     padding: 6px 4px;
+  }
+  /* Zoom cluster: compact + viewport-anchored on phones (the stage can be
+     taller than the screen, so an absolute anchor would sit below the fold) */
+  .zoomCluster {
+    position: fixed;
+    right: 8px;
+    bottom: 12px;
+    padding: 3px 6px;
+    gap: 1px;
+  }
+  .zoomCluster .btn {
+    padding: 6px 8px;
+  }
+  .zoomPct {
+    min-width: 32px;
+    font-size: 11px;
+  }
+  .zoomSep {
+    margin: 0 4px;
+    height: 14px;
   }
   .topTitle {
     font-size: 15px;

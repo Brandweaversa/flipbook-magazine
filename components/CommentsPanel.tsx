@@ -49,6 +49,9 @@ interface Props {
   focus?: { commentId: string; nonce: number } | null;
   // Jump from a comment in the panel to its page in the flipbook.
   onGoToPage?: (page: number, commentId: string) => void;
+  // A screenshot captured from the reader (camera button): opens the
+  // composer with it already attached. nonce makes repeat shots re-trigger.
+  pendingShot?: { path: string; nonce: number } | null;
   onClose: () => void;
 }
 
@@ -72,6 +75,7 @@ export default function CommentsPanel({
   pageCount,
   focus = null,
   onGoToPage,
+  pendingShot = null,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<Tab>("page");
@@ -87,6 +91,17 @@ export default function CommentsPanel({
   const [err, setErr] = useState("");
 
   const myName = displayName || (userEmail || "Someone").split("@")[0];
+
+  // A screenshot taken with the camera button arrives pre-uploaded: put it
+  // in the composer's attach slot and make sure the page tab (with the
+  // composer) is showing.
+  useEffect(() => {
+    if (pendingShot) {
+      setAttachPath(pendingShot.path);
+      setTab("page");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingShot?.nonce]);
 
   // who can be @mentioned here
   useEffect(() => {
