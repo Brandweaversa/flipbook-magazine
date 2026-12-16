@@ -16,6 +16,7 @@ import {
   notify,
   removeMember,
 } from "@/lib/collab";
+import { IconPlus, IconTrash } from "./icons";
 
 const ROLES = ["owner", "editor", "reviewer", "viewer"];
 
@@ -167,9 +168,11 @@ export default function TeamPanel({ bookId, me }: Props) {
               </select>
               <button
                 className="btn btnTiny btnDanger"
+                title={`Remove ${m.display_name || m.email || "this member"}`}
                 onClick={() => onRemove(m)}
               >
-                Remove
+                <IconTrash size={13} />
+                <span className="hideSm">Remove</span>
               </button>
             </div>
           ))}
@@ -214,6 +217,7 @@ export default function TeamPanel({ bookId, me }: Props) {
                     disabled={!addId || Boolean(busy)}
                     onClick={onAdd}
                   >
+                    <IconPlus />
                     Add to team
                   </button>
                 </div>

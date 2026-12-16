@@ -10,6 +10,19 @@ import LoginBox from "./LoginBox";
 import NotificationBell from "./NotificationBell";
 import PresenceBar from "./PresenceBar";
 import TeamPanel from "./TeamPanel";
+import {
+  IconChevronDown,
+  IconChevronUp,
+  IconClose,
+  IconEye,
+  IconGear,
+  IconLibrary,
+  IconLink,
+  IconPlus,
+  IconSwap,
+  IconTrash,
+  IconUpload,
+} from "./icons";
 
 function slugify(title: string): string {
   return title
@@ -526,9 +539,12 @@ export default function AdminApp() {
     return (
       <div className="pageWrap">
         <header className="topbar">
-          <div className="brand">Admin area</div>
+          <div className="brand">
+            <IconGear /> Admin area
+          </div>
           <Link className="btn btnGhost" href="/">
-            &larr; Library
+            <IconLibrary />
+            <span className="hideSm">Library</span>
           </Link>
         </header>
         <div className="card" style={{ marginTop: 20 }}>
@@ -543,11 +559,14 @@ export default function AdminApp() {
   return (
     <div className="pageWrap">
       <header className="topbar">
-        <div className="brand">Admin area</div>
+        <div className="brand">
+          <IconGear /> Admin area
+        </div>
         <div className="topActions">
           {activeBook && (
             <Link className="btn" href={`/read/${activeBook.slug}`}>
-              View magazine
+              <IconEye />
+              <span className="hideSm">View magazine</span>
             </Link>
           )}
           {userId && <NotificationBell userId={userId} />}
@@ -617,6 +636,7 @@ export default function AdminApp() {
               />
               <div className="popupActions">
                 <button className="btn btnPrimary" type="submit">
+                  <IconPlus />
                   Create magazine
                 </button>
               </div>
@@ -672,7 +692,8 @@ export default function AdminApp() {
                     onChange={handleFiles}
                   />
                   <span className="btn btnPrimary" style={{ pointerEvents: "none" }}>
-                    Choose page images to upload
+                    <IconUpload />
+                    <span className="hideSm">Choose page images to upload</span>
                   </span>
                   <div style={{ marginTop: 8 }}>
                     Click the button and select one or many image files (JPG,
@@ -698,11 +719,11 @@ export default function AdminApp() {
                         <div className="muted small">{p.image_path.split("/").pop()}</div>
                       </div>
                       <div className="arrowBtns">
-                        <button className="btn btnTiny" onClick={() => movePage(i, -1)} title="Move up">
-                          &uarr;
+                        <button className="btn btnTiny" onClick={() => movePage(i, -1)} title="Move up" aria-label="Move page up">
+                          <IconChevronUp size={13} />
                         </button>
-                        <button className="btn btnTiny" onClick={() => movePage(i, 1)} title="Move down">
-                          &darr;
+                        <button className="btn btnTiny" onClick={() => movePage(i, 1)} title="Move down" aria-label="Move page down">
+                          <IconChevronDown size={13} />
                         </button>
                         <label className="btn btnTiny" title="Swap this page's image">
                           <input
@@ -711,10 +732,13 @@ export default function AdminApp() {
                             style={{ display: "none" }}
                             onChange={(e) => replacePage(p, e)}
                           />
-                          <span style={{ pointerEvents: "none" }}>Replace</span>
+                          <span style={{ pointerEvents: "none" }}>
+                            <IconSwap size={13} />
+                            <span className="hideSm">Replace</span>
+                          </span>
                         </label>
-                        <button className="btn btnTiny btnDanger" onClick={() => deletePage(p)}>
-                          Delete
+                        <button className="btn btnTiny btnDanger" onClick={() => deletePage(p)} title="Delete this page" aria-label="Delete page">
+                          <IconTrash size={13} />
                         </button>
                       </div>
                     </div>
@@ -783,8 +807,9 @@ export default function AdminApp() {
                               className="btn btnTiny btnDanger hotspotDelete"
                               onClick={() => deleteLink(l.id)}
                               title="Remove this link"
+                              aria-label="Remove this link"
                             >
-                              ✕
+                              <IconClose size={11} />
                             </button>
                           </div>
                         ))}
@@ -819,9 +844,11 @@ export default function AdminApp() {
                         />
                         <div className="popupActions">
                           <button className="btn btnPrimary btnSmall" onClick={saveLink}>
+                            <IconLink />
                             Save link
                           </button>
                           <button className="btn btnSmall" onClick={() => setPendingRect(null)}>
+                            <IconClose />
                             Cancel
                           </button>
                         </div>
@@ -845,8 +872,10 @@ export default function AdminApp() {
                           className="btn btnTiny btnDanger"
                           style={{ marginLeft: "auto" }}
                           onClick={() => deleteLink(l.id)}
+                          title="Delete this link"
                         >
-                          Delete
+                          <IconTrash size={13} />
+                          <span className="hideSm">Delete</span>
                         </button>
                       </div>
                     ))}
@@ -856,6 +885,7 @@ export default function AdminApp() {
               <div className="panel" style={{ marginTop: 16 }}>
                 <h2>Danger zone</h2>
                 <button className="btn btnDanger" onClick={deleteBook}>
+                  <IconTrash />
                   Delete this whole magazine
                 </button>
               </div>

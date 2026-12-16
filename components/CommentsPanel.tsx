@@ -7,6 +7,7 @@
 // comments through a realtime subscription).
 
 import { useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import { supabase } from "@/lib/supabase";
 import { CommentRow, MemberRow } from "@/lib/types";
 import {
@@ -21,6 +22,16 @@ import {
 } from "@/lib/collab";
 import { shrinkImage } from "@/lib/image";
 import ActivityFeed from "./ActivityFeed";
+import {
+  IconCheck,
+  IconClose,
+  IconExternal,
+  IconPaperclip,
+  IconReply,
+  IconSend,
+  IconTarget,
+  IconTrash,
+} from "./icons";
 
 interface Props {
   slug: string;
@@ -32,6 +43,7 @@ interface Props {
   userEmail: string | null;
   displayName: string;
   viewPages: number[];
+  pageCount?: number;
   // Set when a comment pin is clicked on a page: the panel scrolls to that
   // comment and blinks it. nonce makes repeat clicks re-trigger.
   focus?: { commentId: string; nonce: number } | null;
@@ -57,6 +69,7 @@ export default function CommentsPanel({
   userEmail,
   displayName,
   viewPages,
+  pageCount,
   focus = null,
   onGoToPage,
   onClose,
@@ -363,6 +376,36 @@ export default function CommentsPanel({
     await refresh();
   }
 
+  // Turn pasted links (https://… or www.…) into clickable links that open
+  // in a new tab, so teammates can share references right in a comment.
+  function linkify(text: string): ReactNode[] {
+    const re = /(https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+)/gi;
+    const out: ReactNode[] = [];
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out.push(text.slice(last, m.index));
+      const raw = m[0];
+      const href = raw.startsWith("www.") ? `https://${raw}` : raw;
+      out.push(
+        <a
+          key={`${m.index}-${raw}`}
+          className="bodyLink"
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer nofollow"
+          title="Open in a new tab"
+        >
+          {raw}
+          <IconExternal size={11} />
+        </a>
+      );
+      last = m.index + raw.length;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+
   function renderBody(body: string) {
     const segs = renderSegments(body, team);
     return segs.map((s, i) =>
@@ -371,7 +414,7 @@ export default function CommentsPanel({
           {s.t}
         </span>
       ) : (
-        <span key={i}>{s.t}</span>
+        <span key={i}>{linkify(s.t)}</span>
       )
     );
   }
@@ -431,11 +474,13 @@ export default function CommentsPanel({
                 setReplyAttach(null);
               }}
             >
+              <IconReply size={13} />
               Reply
             </button>
           )}
           {userId && (
             <button className="btn btnTiny" onClick={() => toggleResolve(t)}>
+              <IconCheck size={13} />
               {t.resolved ? "Reopen" : "Resolve"}
             </button>
           )}
@@ -447,12 +492,18 @@ export default function CommentsPanel({
                 if (t.page_number) onGoToPage(t.page_number, t.id);
               }}
             >
-              Show on page
+              <IconTarget size={13} />
+              <span className="hideSm">Show on page</span>
             </button>
           )}
           {userId === t.user_id && (
-            <button className="btn btnTiny btnDanger" onClick={() => del(t.id)}>
-              Delete
+            <button
+              className="btn btnTiny btnDanger"
+              title="Delete this comment"
+              onClick={() => del(t.id)}
+            >
+              <IconTrash size={13} />
+              <span className="hideSm">Delete</span>
             </button>
           )}
         </div>
@@ -488,12 +539,12 @@ export default function CommentsPanel({
               rows={2}
               value={replyDraft}
               onChange={(e) => onReplyChange(e.target.value)}
-              placeholder={`Reply to ${author}… type @ to mention someone`}
+              placeholder={`Reply to ${author}… type @ to mention, paste a link to share`}
               autoFocus
             />
             {replyMention !== null && mentionMenuFor(replyMention, pickReplyMention)}
             <div className="popupActions">
-              <label className="btn btnTiny">
+              <label className="btn btnTiny" title="Attach a reference image">
                 <input
                   type="file"
                   accept="image/*"
@@ -501,15 +552,29 @@ export default function CommentsPanel({
                   onChange={pickReplyAttach}
                 />
                 <span style={{ pointerEvents: "none" }}>
-                  {replyAttach ? "Image attached" : "Attach image"}
+                  <IconPaperclip size={13} />
                 </span>
               </label>
+              {replyAttach && (
+                <span className="attachChip" title="Image attached">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={attUrl(replyAttach)} alt="Attached" />
+                  <button
+                    className="attachRemove"
+                    title="Remove image"
+                    onClick={() => setReplyAttach(null)}
+                  >
+                    <IconClose size={9} />
+                  </button>
+                </span>
+              )}
               <button
                 className="btn btnTiny btnPrimary"
                 disabled={busy || !replyDraft.trim()}
                 onClick={() => postReplyFor(t)}
               >
-                Post reply
+                <IconSend size={13} />
+                Reply
               </button>
               <button
                 className="btn btnTiny"
@@ -518,7 +583,8 @@ export default function CommentsPanel({
                   setReplyAttach(null);
                 }}
               >
-                Cancel
+                <IconClose size={13} />
+                <span className="hideSm">Cancel</span>
               </button>
             </div>
           </div>
@@ -528,6 +594,11 @@ export default function CommentsPanel({
   }
 
   const newPage = viewPages[0] || 1;
+  const spreadLabel =
+    viewPages.length > 1
+      ? `Pages ${viewPages.join("–")}`
+      : `Page ${newPage}`;
+  const spreadSuffix = pageCount ? ` of ${pageCount}` : "";
 
   return (
     <>
@@ -537,7 +608,10 @@ export default function CommentsPanel({
         <div className="drawerHead">
           <div>
             <strong>{bookTitle}</strong>
-            <div className="muted small">Team comments &amp; activity</div>
+            <div className="muted small">
+              <span className="headPageChip">{spreadLabel}{spreadSuffix}</span>
+              <span className="hideSm"> · Team comments &amp; activity</span>
+            </div>
           </div>
           <button className="btn btnSmall" onClick={onClose}>
             Done
@@ -604,8 +678,8 @@ export default function CommentsPanel({
                   onChange={(e) => onDraftChange(e.target.value)}
                   placeholder={
                     tab === "discussion"
-                      ? "Start a discussion… type @ to mention a teammate"
-                      : "Write a comment about this page… type @ to mention someone"
+                      ? "Start a discussion… type @ to mention, paste a link to share"
+                      : "Write a comment about this page… type @ to mention, paste a link to share"
                   }
                   disabled={!userId}
                 />
@@ -614,7 +688,7 @@ export default function CommentsPanel({
                   mentionMenuFor(mentionQuery, pickMainMention)}
                 {err && <div className="errorBox">{err}</div>}
                 <div className="popupActions">
-                  <label className="btn btnSmall">
+                  <label className="btn btnSmall" title="Attach a reference image">
                     <input
                       type="file"
                       accept="image/*"
@@ -622,13 +696,21 @@ export default function CommentsPanel({
                       onChange={pickMainAttach}
                     />
                     <span style={{ pointerEvents: "none" }}>
-                      {attachPath ? "Image attached" : "Attach image"}
+                      <IconPaperclip size={14} />
                     </span>
                   </label>
                   {attachPath && (
-                    <button className="btn btnSmall" onClick={() => setAttachPath(null)}>
-                      Remove image
-                    </button>
+                    <span className="attachChip" title="Image attached">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={attUrl(attachPath)} alt="Attached" />
+                      <button
+                        className="attachRemove"
+                        title="Remove image"
+                        onClick={() => setAttachPath(null)}
+                      >
+                        <IconClose size={9} />
+                      </button>
+                    </span>
                   )}
                   <button
                     className="btn btnSmall btnPrimary"
@@ -636,6 +718,7 @@ export default function CommentsPanel({
                     onClick={postMain}
                   >
                     {busy ? "Working…" : "Post"}
+                    {!busy && <IconSend size={13} />}
                   </button>
                 </div>
               </div>

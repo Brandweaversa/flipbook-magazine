@@ -185,6 +185,9 @@ export function renderSegments(
 ): Array<{ t: string; m: boolean }> {
   if (!body) return [];
   const raw = mentionCandidates(team).map((c) => "@" + c);
+  // No mentionable people: return the body as one plain segment (an empty
+  // regex here would split the text into single characters).
+  if (raw.length === 0) return [{ t: body, m: false }];
   const escaped = raw.map(escapeRegExp);
   const re = new RegExp(`(${escaped.join("|")})`, "gi");
   return body

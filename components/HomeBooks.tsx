@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase, supabaseReady } from "@/lib/supabase";
 import { Book, PageRow } from "@/lib/types";
+import { IconGear } from "./icons";
 
 export default function HomeBooks() {
   const [loading, setLoading] = useState(true);
@@ -78,6 +79,7 @@ export default function HomeBooks() {
         <div className="topActions">
           {loggedIn && <span className="muted small">You are logged in</span>}
           <Link className="btn btnPrimary" href="/admin">
+            <IconGear />
             Admin
           </Link>
         </div>

@@ -10,6 +10,14 @@ import CommentsPanel from "./CommentsPanel";
 import PresenceBar from "./PresenceBar";
 import NotificationBell from "./NotificationBell";
 import LoginBox from "./LoginBox";
+import {
+  IconChevronLeft,
+  IconChevronRight,
+  IconChat,
+  IconClose,
+  IconLibrary,
+  IconPeople,
+} from "./icons";
 
 declare global {
   interface Window {
@@ -86,6 +94,10 @@ export default function Reader({ slug }: { slug: string }) {
     commentId: string;
     nonce: number;
   } | null>(null);
+  // This visitor's role on THIS magazine: owner / editor / reviewer /
+  // viewer. Null for anonymous readers and logged-in non-members.
+  // Only team members see the Library link.
+  const [myRole, setMyRole] = useState<string | null>(null);
 
   // collaboration
   const [panelOpen, setPanelOpen] = useState(false);
@@ -197,9 +209,35 @@ export default function Reader({ slug }: { slug: string }) {
     await supabase.auth.signOut();
     setSessionEmail(null);
     userIdRef.current = null;
+    setMyRole(null);
     setWelcomeBack(null);
     showToast("Logged out.");
   }
+
+  // Look up this visitor's team role on this magazine (owner / editor /
+  // reviewer / viewer). Only team members get the Library link — anonymous
+  // readers just see the magazine they were sent to.
+  const bookId = book?.id || "";
+  useEffect(() => {
+    let alive = true;
+    async function checkRole() {
+      if (!supabase || !bookId || !userIdRef.current) {
+        if (alive) setMyRole(null);
+        return;
+      }
+      const { data } = await supabase
+        .from("magazine_members")
+        .select("role")
+        .eq("book_id", bookId)
+        .eq("user_id", userIdRef.current)
+        .maybeSingle();
+      if (alive) setMyRole((data as { role: string } | null)?.role || null);
+    }
+    checkRole();
+    return () => {
+      alive = false;
+    };
+  }, [bookId, sessionEmail]);
 
   function onSignedIn(email: string, userId: string) {
     setSessionEmail(email);
@@ -764,17 +802,25 @@ export default function Reader({ slug }: { slug: string }) {
   return (
     <div>
       <header className="topbar readerBar">
-        <Link href="/" className="btn btnGhost">
-          &larr; Library
-        </Link>
+        <div className="topLeft">
+          {myRole && (
+            <Link href="/" className="btn btnGhost" title={`You are ${myRole} of this magazine`}>
+              <IconLibrary />
+              <span className="hideSm">Library</span>
+            </Link>
+          )}
+          {myRole && <span className={`roleChip role-${myRole}`}>{myRole}</span>}
+        </div>
         <div className="topTitle">{book?.title}</div>
         <div className="topActions">
           <span className="pageLabel">{pageLabel}</span>
-          <button className="btn" onClick={() => prevNext(-1)}>
-            &lsaquo; Prev
+          <button className="btn" aria-label="Previous page" onClick={() => prevNext(-1)}>
+            <IconChevronLeft />
+            <span className="hideSm">Prev</span>
           </button>
-          <button className="btn" onClick={() => prevNext(1)}>
-            Next &rsaquo;
+          <button className="btn" aria-label="Next page" onClick={() => prevNext(1)}>
+            <span className="hideSm">Next</span>
+            <IconChevronRight />
           </button>
           {book && (
             <PresenceBar
@@ -794,7 +840,8 @@ export default function Reader({ slug }: { slug: string }) {
             className={"btn " + (commentMode ? "btnPrimary" : "")}
             onClick={toggleComments}
           >
-            {commentMode ? "Comments: ON" : "Comments: OFF"}
+            <IconChat />
+            <span className="hideSm">{commentMode ? "Comments: ON" : "Comments"}</span>
           </button>
           {book && (
             <button
@@ -804,14 +851,16 @@ export default function Reader({ slug }: { slug: string }) {
                 setPanelOpen(!panelOpen);
               }}
             >
-              {panelOpen ? "Hide team panel" : "Team panel"}
+              <IconPeople />
+              <span className="hideSm">{panelOpen ? "Hide panel" : "Team panel"}</span>
             </button>
           )}
           {sessionEmail ? (
             <>
-              <span className="muted small">{sessionEmail}</span>
+              <span className="muted small hideSm">{sessionEmail}</span>
               <button className="btn btnGhost" onClick={signOut}>
-                Log out
+                <span className="hideSm">Log out</span>
+                <IconClose />
               </button>
             </>
           ) : (
@@ -917,6 +966,7 @@ export default function Reader({ slug }: { slug: string }) {
           userEmail={sessionEmail}
           displayName={profile?.display_name || ""}
           viewPages={viewPages}
+          pageCount={pageCount}
           focus={panelFocus}
           onGoToPage={goToComment}
           onClose={() => {
