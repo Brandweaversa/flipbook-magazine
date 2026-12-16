@@ -505,3 +505,299 @@ label {
   padding: 6px 12px;
   z-index: 85;
 }
+/* ============ collaboration (presence, panel, notifications, team) ============ */
+.presenceWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.avatarDot {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  cursor: default;
+  flex: none;
+}
+.avatarDot.sm {
+  width: 22px;
+  height: 22px;
+  font-size: 10px;
+  vertical-align: middle;
+}
+.avatarDot.editing {
+  outline: 2px solid #ffd54a;
+  outline-offset: 1px;
+}
+.avatarDot.busy {
+  outline: 2px dashed #d97706;
+  outline-offset: 1px;
+}
+.avatarDot.away {
+  opacity: 0.55;
+}
+.presenceCount {
+  font-size: 12px;
+  color: #67707f;
+  white-space: nowrap;
+}
+.bellWrap {
+  position: relative;
+  display: inline-flex;
+}
+.bellBtn {
+  position: relative;
+  padding: 6px 10px;
+  line-height: 1;
+}
+.bellBadge {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  background: #e8590c;
+  color: #fff;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  min-width: 18px;
+  height: 18px;
+  line-height: 18px;
+  text-align: center;
+  padding: 0 4px;
+}
+.bellBack {
+  position: fixed;
+  inset: 0;
+  z-index: 94;
+}
+.notifMenu {
+  position: fixed;
+  top: 54px;
+  right: 14px;
+  width: 340px;
+  max-width: calc(100vw - 28px);
+  max-height: 60vh;
+  overflow: auto;
+  background: #fff;
+  border: 1px solid #e2e6ec;
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(10, 20, 40, 0.25);
+  z-index: 95;
+  padding: 8px;
+}
+.notifHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 8px;
+  border-bottom: 1px solid #eef0f4;
+}
+.notifItem {
+  padding: 8px 6px;
+  font-size: 13px;
+  border-bottom: 1px solid #eef0f4;
+  cursor: pointer;
+}
+.notifItem:hover {
+  background: #f7f8fb;
+}
+.notifItem.unread {
+  background: #f2f2ff;
+}
+.notifMeta {
+  color: #67707f;
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+.availSelect {
+  border: 1px solid #c9cfda;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  background: #fff;
+}
+.roleSelect {
+  border: 1px solid #c9cfda;
+  border-radius: 8px;
+  padding: 4px 6px;
+  font-size: 13px;
+  background: #fff;
+}
+.availTag {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  border: 1px solid #c9cfda;
+  color: #4a5261;
+  text-transform: capitalize;
+  flex: none;
+}
+.availTag.available {
+  border-color: #0e9f6e;
+  color: #0b7c56;
+}
+.availTag.busy {
+  border-color: #d97706;
+  color: #9a5b04;
+}
+.availTag.away {
+  color: #67707f;
+}
+.memberRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid #eef0f4;
+}
+.activityItem {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  padding: 7px 0;
+  border-bottom: 1px solid #eef0f4;
+  align-items: flex-start;
+}
+.activityDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex: none;
+}
+
+/* reader team panel drawer */
+.drawerBack {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 15, 25, 0.35);
+  z-index: 64;
+}
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 380px;
+  max-width: 94vw;
+  background: #fff;
+  z-index: 65;
+  box-shadow: -8px 0 30px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+}
+.drawerHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px;
+  border-bottom: 1px solid #eef0f4;
+}
+.drawerTabs {
+  display: flex;
+  border-bottom: 1px solid #eef0f4;
+}
+.drawerTab {
+  flex: 1;
+  padding: 10px 6px;
+  text-align: center;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
+  color: #67707f;
+  cursor: pointer;
+}
+.drawerTab.active {
+  color: #4f46e5;
+  border-color: #4f46e5;
+  font-weight: 600;
+}
+.drawerBody {
+  flex: 1;
+  overflow: auto;
+  padding: 12px 14px 20px;
+}
+.thread {
+  border: 1px solid #e2e6ec;
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 10px;
+  background: #fff;
+}
+.thread.resolved {
+  opacity: 0.7;
+  background: #f6fef9;
+  border-color: #bfe8cf;
+}
+.composerBox {
+  background: #f7f8fb;
+}
+.threadBody {
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 4px;
+}
+.mentionTag {
+  background: #f2f2ff;
+  color: #4f46e5;
+  font-weight: 600;
+  border-radius: 4px;
+  padding: 0 3px;
+}
+.resolvedBadge {
+  background: #d1fae5;
+  color: #0b7c56;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 1px 8px;
+  margin-left: 6px;
+}
+.replyItem {
+  margin: 8px 0 0 16px;
+  border-left: 2px solid #eef0f4;
+  padding-left: 10px;
+  font-size: 13px;
+}
+.attachThumb {
+  display: block;
+  max-width: 120px;
+  max-height: 90px;
+  border-radius: 6px;
+  border: 1px solid #e2e6ec;
+  margin-top: 6px;
+}
+.mentionMenu {
+  border: 1px solid #e2e6ec;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(10, 20, 40, 0.18);
+  max-height: 160px;
+  overflow: auto;
+  font-size: 13px;
+  margin-top: 4px;
+}
+.mentionOpt {
+  padding: 6px 10px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mentionOpt:hover {
+  background: #f2f2ff;
+}
+.editingBanner {
+  background: #fff3cd;
+  color: #664d03;
+}

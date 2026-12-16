@@ -2,8 +2,13 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase, supabaseReady } from "@/lib/supabase";
-import { Book, CommentRow, LinkRow, PageRow } from "@/lib/types";
+import { Book, CommentRow, LinkRow, PageRow, ProfileRow } from "@/lib/types";
+import { ensureProfile, PresenceInfo } from "@/lib/collab";
+import CommentsPanel from "./CommentsPanel";
+import PresenceBar from "./PresenceBar";
+import NotificationBell from "./NotificationBell";
 import LoginBox from "./LoginBox";
 
 declare global {
@@ -83,6 +88,12 @@ export default function Reader({ slug }: { slug: string }) {
   const [draft, setDraft] = useState("");
   const [busyImages, setBusyImages] = useState(0);
 
+  // collaboration
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [viewPages, setViewPages] = useState<number[]>([]);
+  const [profile, setProfile] = useState<ProfileRow | null>(null);
+  const [presenceList, setPresenceList] = useState<PresenceInfo[]>([]);
+
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const flipRef = useRef<HTMLDivElement | null>(null);
   const bookIdRef = useRef("");
@@ -97,6 +108,8 @@ export default function Reader({ slug }: { slug: string }) {
   const busyCountRef = useRef(0);
   const rebuildRef = useRef<(() => void) | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const targetPageRef = useRef(0);
+  const commentsChanRef = useRef<RealtimeChannel | null>(null);
 
   function showToast(msg: string) {
     setToast(msg);
@@ -196,6 +209,9 @@ export default function Reader({ slug }: { slug: string }) {
     userIdRef.current = userId;
     setShowLogin(false);
     showToast(`Logged in as ${email}`);
+    if (supabase) {
+      ensureProfile(userId, email).then((p) => setProfile(p));
+    }
     if (supabase && bookIdRef.current) {
       supabase
         .from("states")
@@ -226,6 +242,11 @@ export default function Reader({ slug }: { slug: string }) {
   const pinComments = pinPop
     ? comments.filter((c) => c.page_number === pinPop.page && keyOf(c) === pinPop.key)
     : [];
+
+  // Someone is editing a page the reader is currently looking at?
+  const editingHere = presenceList.filter(
+    (v) => v.editing_page && viewPages.includes(v.editing_page)
+  );
 
   // -------- rebuild overlays whenever data or mode changes --------
   useEffect(() => {
@@ -264,6 +285,7 @@ export default function Reader({ slug }: { slug: string }) {
       const vis = view.filter((n: number) => n > 0);
       const total = pagesRef.current.length;
       if (vis.length === 0) return;
+      setViewPages(vis);
       if (vis.length === 2) setPageLabel(`Pages ${vis[0]}-${vis[1]} of ${total}`);
       else setPageLabel(`Page ${vis[0]} of ${total}`);
     }
@@ -346,8 +368,10 @@ export default function Reader({ slug }: { slug: string }) {
           });
 
         const groups = new Map<string, CommentRow[]>();
+        // Only top-level, pinned comments become map pins. Replies and the
+        // team-panel comments (no pin position) live in the panel drawer.
         allComments
-          .filter((c) => c.page_number === pn)
+          .filter((c) => c.page_number === pn && !c.parent_id && c.x !== null && c.y !== null)
           .forEach((c) => {
             const k = keyOf(c);
             const arr = groups.get(k) || [];
@@ -418,6 +442,18 @@ export default function Reader({ slug }: { slug: string }) {
       updateLabel();
       ensureNear();
       setPhase("ready");
+
+      // Deep link (?page=N from a notification or activity item): jump now.
+      if (targetPageRef.current > 1) {
+        const t = Math.min(targetPageRef.current, Math.max(1, pages.length));
+        setTimeout(() => {
+          try {
+            window.jQuery(flipRef.current!).turn("page", t);
+          } catch {
+            /* ignore */
+          }
+        }, 80);
+      }
     }
 
     async function boot() {
@@ -450,6 +486,15 @@ export default function Reader({ slug }: { slug: string }) {
       setBook(bookRow);
       bookIdRef.current = bookRow.id;
 
+      // Deep link support: /read/slug?page=5 opens straight at page 5.
+      try {
+        const q = new URLSearchParams(window.location.search);
+        const qPage = Number(q.get("page") || 0);
+        if (qPage >= 1) targetPageRef.current = Math.floor(qPage);
+      } catch {
+        /* ignore */
+      }
+
       const { data: pgs } = await supabase
         .from("pages")
         .select("*")
@@ -474,14 +519,29 @@ export default function Reader({ slug }: { slug: string }) {
       setLinks(linksRef.current);
       applyComments((cms as CommentRow[]) || []);
 
+      // Live comments: when teammates post or resolve something, refresh.
+      commentsChanRef.current = supabase
+        .channel(`book:${bookRow.id}:comments`)
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "comments", filter: `book_id=eq.${bookRow.id}` },
+          () => {
+            refreshComments();
+          }
+        )
+        .subscribe();
+
       if (sess?.user) {
+        ensureProfile(sess.user.id, sess.user.email || null).then((p) => {
+          if (!cancelled) setProfile(p);
+        });
         const { data: st } = await supabase
           .from("states")
           .select("*")
           .eq("book_id", bookRow.id)
           .eq("user_id", sess.user.id)
           .maybeSingle();
-        if (!cancelled && st && st.page_number > 1) {
+        if (!cancelled && !targetPageRef.current && st && st.page_number > 1) {
           setWelcomeBack(st.page_number);
         }
       }
@@ -585,6 +645,14 @@ export default function Reader({ slug }: { slug: string }) {
       document.removeEventListener("keydown", onKey);
       flipEl?.removeEventListener("click", onClick);
       if (unsub) unsub();
+      if (commentsChanRef.current && supabase) {
+        try {
+          supabase.removeChannel(commentsChanRef.current);
+        } catch {
+          /* ignore */
+        }
+        commentsChanRef.current = null;
+      }
       if (initedRef.current && flipRef.current && window.jQuery) {
         try {
           window.jQuery(flipRef.current).turn("destroy").empty();
@@ -637,12 +705,34 @@ export default function Reader({ slug }: { slug: string }) {
           <button className="btn" onClick={() => prevNext(1)}>
             Next &rsaquo;
           </button>
+          {book && (
+            <PresenceBar
+              bookId={book.id}
+              userId={userIdRef.current}
+              email={sessionEmail}
+              displayName={profile?.display_name || ""}
+              status={profile?.status || "available"}
+              currentPage={viewPages[0] || 1}
+              onSync={(list) => setPresenceList(list)}
+            />
+          )}
+          {sessionEmail && userIdRef.current && (
+            <NotificationBell userId={userIdRef.current} />
+          )}
           <button
             className={"btn " + (commentMode ? "btnPrimary" : "")}
             onClick={toggleComments}
           >
             {commentMode ? "Comments: ON" : "Comments: OFF"}
           </button>
+          {book && (
+            <button
+              className={"btn " + (panelOpen ? "btnPrimary" : "")}
+              onClick={() => setPanelOpen(!panelOpen)}
+            >
+              {panelOpen ? "Hide team panel" : "Team panel"}
+            </button>
+          )}
           {sessionEmail ? (
             <>
               <span className="muted small">{sessionEmail}</span>
@@ -668,6 +758,15 @@ export default function Reader({ slug }: { slug: string }) {
           <button className="btn btnSmall" onClick={toggleComments}>
             Turn off
           </button>
+        </div>
+      )}
+
+      {!commentMode && editingHere.length > 0 && (
+        <div className="modeBanner editingBanner">
+          <span>
+            {editingHere[0].name} is editing page {editingHere[0].editing_page} right
+            now — images may change as you read.
+          </span>
         </div>
       )}
 
@@ -772,6 +871,21 @@ export default function Reader({ slug }: { slug: string }) {
             </button>
           </div>
         </div>
+      )}
+
+      {panelOpen && book && (
+        <CommentsPanel
+          slug={book.slug}
+          bookId={book.id}
+          bookTitle={book.title}
+          comments={comments}
+          refresh={refreshComments}
+          userId={userIdRef.current}
+          userEmail={sessionEmail}
+          displayName={profile?.display_name || ""}
+          viewPages={viewPages}
+          onClose={() => setPanelOpen(false)}
+        />
       )}
 
       {showLogin && (

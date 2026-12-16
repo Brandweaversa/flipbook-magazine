@@ -3,8 +3,13 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { supabase, supabaseReady, PAGES_BUCKET } from "@/lib/supabase";
-import { Book, LinkRow, PageRow } from "@/lib/types";
+import { Book, LinkRow, PageRow, ProfileRow } from "@/lib/types";
+import { shrinkImage } from "@/lib/image";
+import { ensureProfile, logActivity, notifyMembers, updateStatus } from "@/lib/collab";
 import LoginBox from "./LoginBox";
+import NotificationBell from "./NotificationBell";
+import PresenceBar from "./PresenceBar";
+import TeamPanel from "./TeamPanel";
 
 function slugify(title: string): string {
   return title
@@ -19,36 +24,8 @@ function pageUrl(path: string): string {
   return supabase.storage.from(PAGES_BUCKET).getPublicUrl(path).data.publicUrl;
 }
 
-// Magazine pages are shown on screen at about 570 px wide, so anything much
-// wider than 1600 px is wasted weight for readers. Uploads and replacements
-// are resized (and re-encoded as high-quality JPEG) in the browser before
-// they ever reach Supabase. If the file is already small, it is kept as-is.
-const MAX_UPLOAD_WIDTH = 1600;
-
-async function shrinkImage(file: File): Promise<File> {
-  try {
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, MAX_UPLOAD_WIDTH / bmp.width);
-    if (scale >= 1 && file.size < 450 * 1024) return file; // already light
-    const w = Math.max(1, Math.round(bmp.width * scale));
-    const h = Math.max(1, Math.round(bmp.height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return file;
-    ctx.drawImage(bmp, 0, 0, w, h);
-    if (typeof bmp.close === "function") bmp.close();
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", 0.85)
-    );
-    if (!blob) return file;
-    const name = file.name.replace(/\.[^.]+$/, "") + ".jpg";
-    return new File([blob], name, { type: "image/jpeg" });
-  } catch {
-    return file; // could not process - upload the original
-  }
-}
+// (pageUrl helper above; image shrinking now lives in lib/image.ts and is
+// shared with the comment attachment uploader)
 
 interface Rect {
   x: number;
@@ -61,6 +38,8 @@ export default function AdminApp() {
   const [loading, setLoading] = useState(true);
   const [loggedIn, setLoggedIn] = useState(false);
   const [userEmail, setUserEmail] = useState("");
+  const [userId, setUserId] = useState("");
+  const [profile, setProfile] = useState<ProfileRow | null>(null);
 
   const [books, setBooks] = useState<Book[]>([]);
   const [activeId, setActiveId] = useState("");
@@ -106,6 +85,12 @@ export default function AdminApp() {
       if (data?.session?.user) {
         setLoggedIn(true);
         setUserEmail(data.session.user.email || "");
+        setUserId(data.session.user.id);
+        ensureProfile(data.session.user.id, data.session.user.email || null).then(
+          (p) => {
+            if (!cancelled) setProfile(p);
+          }
+        );
       }
       setLoading(false);
     }
@@ -115,7 +100,11 @@ export default function AdminApp() {
       const { data } = supabase.auth.onAuthStateChange((_e, s) => {
         setLoggedIn(Boolean(s?.user));
         setUserEmail(s?.user?.email || "");
-        if (s?.user) loadBooks();
+        setUserId(s?.user?.id || "");
+        if (s?.user) {
+          loadBooks();
+          ensureProfile(s.user.id, s.user.email || null).then((p) => setProfile(p));
+        }
       });
       unsub = () => data.subscription.unsubscribe();
     }
@@ -186,7 +175,17 @@ export default function AdminApp() {
     setNewTitle("");
     setNewSlug("");
     await loadBooks();
-    if (data) setActiveId((data as Book).id);
+    if (data) {
+      const newBook = data as Book;
+      setActiveId(newBook.id);
+      logActivity(newBook.id, {
+        actor_id: userId || null,
+        actor_name: profile?.display_name || userEmail,
+        action: "created_book",
+        object_type: "book",
+        details: title,
+      });
+    }
     say(`Magazine "${title}" created. Now add your page images below.`);
   }
 
@@ -235,6 +234,24 @@ export default function AdminApp() {
     setBusyMsg("");
     e.target.value = "";
     await loadActive();
+    if (done > 0) {
+      logActivity(activeBook.id, {
+        actor_id: userId || null,
+        actor_name: profile?.display_name || userEmail,
+        action: "uploaded",
+        object_type: "pages",
+        details: `${done} new page${done === 1 ? "" : "s"}`,
+      });
+      notifyMembers(activeBook.id, userId || null, {
+        type: "page_changed",
+        book_id: activeBook.id,
+        book_title: activeBook.title,
+        slug: activeBook.slug,
+        page_number: null,
+        body: `${profile?.display_name || userEmail} added ${done} new page${done === 1 ? "" : "s"} to "${activeBook.title}".`,
+        link: `/read/${activeBook.slug}`,
+      });
+    }
     if (failed === 0) {
       say(`${done} page${done === 1 ? "" : "s"} uploaded. They appear below in order.`);
     } else {
@@ -279,6 +296,22 @@ export default function AdminApp() {
     await renumberAll(activeBook.id, remaining);
     setBusyMsg("");
     await loadActive();
+    logActivity(activeBook.id, {
+      actor_id: userId || null,
+      actor_name: profile?.display_name || userEmail,
+      action: "removed_page",
+      object_type: "page",
+      page_number: page.page_number,
+    });
+    notifyMembers(activeBook.id, userId || null, {
+      type: "page_changed",
+      book_id: activeBook.id,
+      book_title: activeBook.title,
+      slug: activeBook.slug,
+      page_number: null,
+      body: `${profile?.display_name || userEmail} removed page ${page.page_number} of "${activeBook.title}".`,
+      link: `/read/${activeBook.slug}`,
+    });
     say("Page deleted and order fixed.");
   }
 
@@ -318,6 +351,22 @@ export default function AdminApp() {
     await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
     setBusyMsg("");
     await loadActive();
+    logActivity(activeBook.id, {
+      actor_id: userId || null,
+      actor_name: profile?.display_name || userEmail,
+      action: "replaced",
+      object_type: "page",
+      page_number: page.page_number,
+    });
+    notifyMembers(activeBook.id, userId || null, {
+      type: "page_changed",
+      book_id: activeBook.id,
+      book_title: activeBook.title,
+      slug: activeBook.slug,
+      page_number: page.page_number,
+      body: `${profile?.display_name || userEmail} replaced page ${page.page_number} of "${activeBook.title}".`,
+      link: `/read/${activeBook.slug}?page=${page.page_number}`,
+    });
     say(`Page ${page.page_number} replaced.`);
   }
 
@@ -413,13 +462,35 @@ export default function AdminApp() {
     setLinkUrl("");
     setLinkLabel("");
     await loadActive();
+    logActivity(activeBook.id, {
+      actor_id: userId || null,
+      actor_name: profile?.display_name || userEmail,
+      action: "link_added",
+      object_type: "link",
+      page_number: linkPage.page_number,
+      details: linkLabel.trim() || full,
+    });
     say("Link saved. Readers will see a clickable box there.");
   }
 
   async function deleteLink(id: string) {
-    if (!supabase) return;
+    if (!supabase || !activeBook) return;
+    const { data: lrow } = await supabase
+      .from("links")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
     await supabase.from("links").delete().eq("id", id);
     await loadActive();
+    if (lrow) {
+      logActivity(activeBook.id, {
+        actor_id: userId || null,
+        actor_name: profile?.display_name || userEmail,
+        action: "link_removed",
+        object_type: "link",
+        page_number: (lrow as LinkRow).page_number,
+      });
+    }
     say("Link removed.");
   }
 
@@ -479,6 +550,32 @@ export default function AdminApp() {
               View magazine
             </Link>
           )}
+          {userId && <NotificationBell userId={userId} />}
+          {activeBook && (
+            <PresenceBar
+              bookId={activeBook.id}
+              userId={userId || null}
+              email={userEmail}
+              displayName={profile?.display_name || ""}
+              status={profile?.status || "available"}
+              currentPage={linkPage?.page_number || 1}
+              editingPage={linkPage ? linkPage.page_number : null}
+            />
+          )}
+          <select
+            className="availSelect"
+            value={profile?.status || "available"}
+            onChange={async (e) => {
+              const next = e.target.value;
+              if (profile) setProfile({ ...profile, status: next });
+              if (userId) await updateStatus(userId, next);
+            }}
+            title="Your availability - teammates see this"
+          >
+            <option value="available">Available</option>
+            <option value="busy">Busy</option>
+            <option value="away">Away</option>
+          </select>
           <span className="muted small">{userEmail}</span>
           <button
             className="btn"
@@ -628,6 +725,17 @@ export default function AdminApp() {
                   ))}
                 </div>
               </div>
+
+              {userId && (
+                <TeamPanel
+                  bookId={activeBook.id}
+                  me={{
+                    id: userId,
+                    name: profile?.display_name || userEmail,
+                    email: userEmail,
+                  }}
+                />
+              )}
 
               <div className="panel">
                 <h2>Clickable links on pages</h2>

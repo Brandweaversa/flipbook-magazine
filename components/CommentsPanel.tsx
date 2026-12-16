@@ -1,0 +1,573 @@
+"use client";
+
+// Team panel drawer for the reader: page comments, the internal team
+// discussion (magazine-wide), and the live activity feed.
+// Features: threaded replies, @mention autocomplete, resolve/reopen,
+// reference image attachments, and live updates (the Reader refreshes
+// comments through a realtime subscription).
+
+import { useEffect, useMemo, useState } from "react";
+import { supabase } from "@/lib/supabase";
+import { CommentRow, MemberRow } from "@/lib/types";
+import {
+  colorFor,
+  getTeam,
+  initialsOf,
+  logActivity,
+  notify,
+  parseMentions,
+  renderSegments,
+  snippet,
+} from "@/lib/collab";
+import { shrinkImage } from "@/lib/image";
+import ActivityFeed from "./ActivityFeed";
+
+interface Props {
+  slug: string;
+  bookId: string;
+  bookTitle: string;
+  comments: CommentRow[];
+  refresh: () => Promise<void>;
+  userId: string | null;
+  userEmail: string | null;
+  displayName: string;
+  viewPages: number[];
+  onClose: () => void;
+}
+
+type Tab = "page" | "discussion" | "activity";
+
+function attUrl(path: string): string {
+  if (!supabase) return "";
+  return supabase.storage.from("comment-attachments").getPublicUrl(path).data.publicUrl;
+}
+
+export default function CommentsPanel({
+  slug,
+  bookId,
+  bookTitle,
+  comments,
+  refresh,
+  userId,
+  userEmail,
+  displayName,
+  viewPages,
+  onClose,
+}: Props) {
+  const [tab, setTab] = useState<Tab>("page");
+  const [team, setTeam] = useState<MemberRow[]>([]);
+  const [draft, setDraft] = useState("");
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [attachPath, setAttachPath] = useState<string | null>(null);
+  const [replyTo, setReplyTo] = useState<CommentRow | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [replyMention, setReplyMention] = useState<string | null>(null);
+  const [replyAttach, setReplyAttach] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const myName = displayName || (userEmail || "Someone").split("@")[0];
+
+  // who can be @mentioned here
+  useEffect(() => {
+    let alive = true;
+    getTeam(bookId).then((t) => {
+      if (alive) setTeam(t);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bookId]);
+
+  const topLevel = useMemo(
+    () => comments.filter((c) => !c.parent_id),
+    [comments]
+  );
+  const replyMap = useMemo(() => {
+    const m = new Map<string, CommentRow[]>();
+    comments.forEach((c) => {
+      if (c.parent_id) {
+        const a = m.get(c.parent_id) || [];
+        a.push(c);
+        m.set(c.parent_id, a);
+      }
+    });
+    m.forEach((arr) => arr.sort((x, y) => (x.created_at < y.created_at ? -1 : 1)));
+    return m;
+  }, [comments]);
+
+  const threads = useMemo(() => {
+    const base =
+      tab === "discussion"
+        ? topLevel.filter((c) => c.page_number === null)
+        : topLevel.filter(
+            (c) =>
+              c.page_number !== null &&
+              (viewPages.length === 0 || viewPages.includes(c.page_number))
+          );
+    return base.sort((x, y) => (x.created_at < y.created_at ? -1 : 1));
+  }, [topLevel, tab, viewPages]);
+
+  // ---------- mention autocomplete ----------
+  function onDraftChange(v: string) {
+    setDraft(v);
+    const m = /@([\w.-]*)$/.exec(v);
+    setMentionQuery(m ? m[1] : null);
+  }
+  function onReplyChange(v: string) {
+    setReplyDraft(v);
+    const m = /@([\w.-]*)$/.exec(v);
+    setReplyMention(m ? m[1] : null);
+  }
+  function pickMainMention(m: MemberRow) {
+    const name = m.display_name || (m.email || "team").split("@")[0];
+    setDraft(draft.replace(/@([\w.-]*)$/, `@${name} `));
+    setMentionQuery(null);
+  }
+  function pickReplyMention(m: MemberRow) {
+    const name = m.display_name || (m.email || "team").split("@")[0];
+    setReplyDraft(replyDraft.replace(/@([\w.-]*)$/, `@${name} `));
+    setReplyMention(null);
+  }
+
+  function mentionMenuFor(query: string, pick: (m: MemberRow) => void) {
+    const q = query.toLowerCase();
+    const matches = team
+      .filter(
+        (m) =>
+          (m.display_name || "").toLowerCase().includes(q) ||
+          (m.email || "").toLowerCase().includes(q)
+      )
+      .slice(0, 6);
+    if (matches.length === 0) return null;
+    return (
+      <div className="mentionMenu">
+        {matches.map((m) => (
+          <div key={m.user_id} className="mentionOpt" onClick={() => pick(m)}>
+            <span
+              className="avatarDot sm"
+              style={{ background: m.color || colorFor(m.user_id) }}
+            >
+              {initialsOf(m.display_name || m.email || "?")}
+            </span>{" "}
+            {m.display_name || m.email}
+            <span className="muted small"> · {m.role}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  // ---------- attachments ----------
+  async function pickMainAttach(e: React.ChangeEvent<HTMLInputElement>) {
+    await uploadAttach(e, setAttachPath);
+  }
+  async function pickReplyAttach(e: React.ChangeEvent<HTMLInputElement>) {
+    await uploadAttach(e, setReplyAttach);
+  }
+  async function uploadAttach(
+    e: React.ChangeEvent<HTMLInputElement>,
+    setter: (p: string | null) => void
+  ) {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f || !supabase || !userId) return;
+    setErr("");
+    setBusy(true);
+    try {
+      const shrunk = await shrinkImage(f, 1200, 0.85);
+      const safe = shrunk.name.replace(/[^\w.\-]+/g, "-");
+      const path = `${bookId}/${Date.now()}-ref-${Math.random()
+        .toString(36)
+        .slice(2, 8)}-${safe}`;
+      const { error } = await supabase.storage
+        .from("comment-attachments")
+        .upload(path, shrunk, { cacheControl: "31536000", upsert: false });
+      if (error) {
+        setErr("Could not upload the image: " + error.message);
+      } else {
+        setter(path);
+      }
+    } catch {
+      setErr("Could not read that image file.");
+    }
+    setBusy(false);
+  }
+
+  // ---------- posting ----------
+  async function postMain() {
+    await postComment({ body: draft, parentId: null, attach: attachPath });
+  }
+  async function postReplyFor(t: CommentRow) {
+    await postComment({ body: replyDraft, parentId: t.id, attach: replyAttach, parent: t });
+  }
+
+  async function postComment(opts: {
+    body: string;
+    parentId: string | null;
+    attach: string | null;
+    parent?: CommentRow;
+  }) {
+    if (!supabase || !userId) return;
+    const body = opts.body.trim();
+    if (!body) return;
+    const isDiscussion = tab === "discussion";
+    const page = isDiscussion ? null : viewPages[0] || 1;
+    setErr("");
+    setBusy(true);
+    const mentioned = parseMentions(body, team);
+    const { error } = await supabase.from("comments").insert({
+      book_id: bookId,
+      page_number: page,
+      user_id: userId,
+      email: userEmail,
+      body,
+      parent_id: opts.parentId,
+      mentions: mentioned,
+      attachment_path: opts.attach,
+    });
+    setBusy(false);
+    if (error) {
+      setErr("Could not post: " + error.message);
+      return;
+    }
+    setDraft("");
+    setReplyDraft("");
+    setReplyTo(null);
+    setAttachPath(null);
+    setReplyAttach(null);
+    setMentionQuery(null);
+    setReplyMention(null);
+    await refresh();
+
+    // notifications (best-effort)
+    const link = `/read/${slug}${page ? `?page=${page}` : ""}`;
+    if (opts.parent && opts.parent.user_id && opts.parent.user_id !== userId) {
+      await notify([opts.parent.user_id], {
+        type: "reply",
+        actor_id: userId,
+        actor_name: myName,
+        book_id: bookId,
+        book_title: bookTitle,
+        slug,
+        page_number: page,
+        body: `${myName} replied: ${snippet(body)}`,
+        link,
+      });
+    }
+    const others = mentioned.filter((u) => u !== userId);
+    if (others.length) {
+      await notify(others, {
+        type: "mention",
+        actor_id: userId,
+        actor_name: myName,
+        book_id: bookId,
+        book_title: bookTitle,
+        slug,
+        page_number: page,
+        body: `${myName} mentioned you: ${snippet(body)}`,
+        link,
+      });
+    }
+    await logActivity(bookId, {
+      actor_id: userId,
+      actor_name: myName,
+      action: "commented",
+      object_type: isDiscussion ? "discussion" : "page",
+      page_number: page,
+    });
+  }
+
+  async function toggleResolve(c: CommentRow) {
+    if (!supabase || !userId) return;
+    const next = !c.resolved;
+    await supabase
+      .from("comments")
+      .update({
+        resolved: next,
+        resolved_at: next ? new Date().toISOString() : null,
+        resolved_by: next ? userId : null,
+      })
+      .eq("id", c.id);
+    await refresh();
+    await logActivity(bookId, {
+      actor_id: userId,
+      actor_name: myName,
+      action: next ? "resolved" : "reopened",
+      object_type: "comment",
+      page_number: c.page_number,
+    });
+    if (next && c.user_id && c.user_id !== userId) {
+      await notify([c.user_id], {
+        type: "resolved",
+        actor_id: userId,
+        actor_name: myName,
+        book_id: bookId,
+        book_title: bookTitle,
+        slug,
+        page_number: c.page_number,
+        body: `${myName} resolved your comment: ${snippet(c.body, 60)}`,
+        link: `/read/${slug}${c.page_number ? `?page=${c.page_number}` : ""}`,
+      });
+    }
+  }
+
+  async function del(id: string) {
+    if (!supabase) return;
+    await supabase.from("comments").delete().eq("id", id);
+    await refresh();
+  }
+
+  function renderBody(body: string) {
+    const segs = renderSegments(body, team);
+    return segs.map((s, i) =>
+      s.m ? (
+        <span key={i} className="mentionTag">
+          {s.t}
+        </span>
+      ) : (
+        <span key={i}>{s.t}</span>
+      )
+    );
+  }
+
+  function threadView(t: CommentRow) {
+    const replies = replyMap.get(t.id) || [];
+    const author = t.email || "Anonymous";
+    return (
+      <div key={t.id} className={"thread" + (t.resolved ? " resolved" : "")}>
+        <div className="commentMeta">
+          <span
+            className="avatarDot sm"
+            style={{ background: colorFor(t.user_id) }}
+          >
+            {initialsOf(author)}
+          </span>{" "}
+          <strong>{author}</strong>
+          {t.page_number ? (
+            <span> · page {t.page_number}</span>
+          ) : (
+            <span> · discussion</span>
+          )}
+          {" · "}
+          {new Date(t.created_at).toLocaleString()}
+          {t.resolved && <span className="resolvedBadge">Resolved</span>}
+        </div>
+        <div className="threadBody">{renderBody(t.body)}</div>
+        {t.attachment_path && (
+          <a href={attUrl(t.attachment_path)} target="_blank" rel="noopener noreferrer">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              className="attachThumb"
+              src={attUrl(t.attachment_path)}
+              alt="Reference image"
+            />
+          </a>
+        )}
+        <div className="popupActions">
+          {userId && (
+            <button
+              className="btn btnTiny"
+              onClick={() => {
+                setReplyTo(replyTo?.id === t.id ? null : t);
+                setReplyDraft("");
+                setReplyAttach(null);
+              }}
+            >
+              Reply
+            </button>
+          )}
+          {userId && (
+            <button className="btn btnTiny" onClick={() => toggleResolve(t)}>
+              {t.resolved ? "Reopen" : "Resolve"}
+            </button>
+          )}
+          {userId === t.user_id && (
+            <button className="btn btnTiny btnDanger" onClick={() => del(t.id)}>
+              Delete
+            </button>
+          )}
+        </div>
+
+        {replies.map((r) => (
+          <div key={r.id} className="replyItem">
+            <div className="commentMeta">
+              <strong>{r.email || "Anonymous"}</strong> ·{" "}
+              {new Date(r.created_at).toLocaleString()}
+            </div>
+            <div className="threadBody">{renderBody(r.body)}</div>
+            {r.attachment_path && (
+              <a href={attUrl(r.attachment_path)} target="_blank" rel="noopener noreferrer">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  className="attachThumb"
+                  src={attUrl(r.attachment_path)}
+                  alt="Reference image"
+                />
+              </a>
+            )}
+            {userId === r.user_id && (
+              <button className="btn btnTiny btnDanger" onClick={() => del(r.id)}>
+                Delete
+              </button>
+            )}
+          </div>
+        ))}
+
+        {replyTo?.id === t.id && (
+          <div style={{ marginTop: 8 }}>
+            <textarea
+              rows={2}
+              value={replyDraft}
+              onChange={(e) => onReplyChange(e.target.value)}
+              placeholder={`Reply to ${author}… type @ to mention someone`}
+              autoFocus
+            />
+            {replyMention !== null && mentionMenuFor(replyMention, pickReplyMention)}
+            <div className="popupActions">
+              <label className="btn btnTiny">
+                <input
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={pickReplyAttach}
+                />
+                <span style={{ pointerEvents: "none" }}>
+                  {replyAttach ? "Image attached" : "Attach image"}
+                </span>
+              </label>
+              <button
+                className="btn btnTiny btnPrimary"
+                disabled={busy || !replyDraft.trim()}
+                onClick={() => postReplyFor(t)}
+              >
+                Post reply
+              </button>
+              <button
+                className="btn btnTiny"
+                onClick={() => {
+                  setReplyTo(null);
+                  setReplyAttach(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const newPage = viewPages[0] || 1;
+
+  return (
+    <>
+      <div className="drawerBack" onClick={onClose} />
+      <aside className="drawer">
+        <div className="drawerHead">
+          <div>
+            <strong>{bookTitle}</strong>
+            <div className="muted small">Team comments &amp; activity</div>
+          </div>
+          <button className="btn btnSmall" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <div className="drawerTabs">
+          <button
+            className={"drawerTab" + (tab === "page" ? " active" : "")}
+            onClick={() => setTab("page")}
+          >
+            This page
+          </button>
+          <button
+            className={"drawerTab" + (tab === "discussion" ? " active" : "")}
+            onClick={() => setTab("discussion")}
+          >
+            Discussion
+          </button>
+          <button
+            className={"drawerTab" + (tab === "activity" ? " active" : "")}
+            onClick={() => setTab("activity")}
+          >
+            Activity
+          </button>
+        </div>
+        <div className="drawerBody">
+          {tab === "activity" ? (
+            <ActivityFeed bookId={bookId} userId={userId} />
+          ) : (
+            <>
+              {threads.length === 0 && (
+                <p className="muted small">
+                  {tab === "discussion"
+                    ? userId
+                      ? "No discussion posts yet. Start the conversation below."
+                      : "No discussion posts yet."
+                    : viewPages.length === 0
+                      ? "Flip to a page to see its comments."
+                      : "No comments on this page yet."}
+                </p>
+              )}
+              {threads.map((t) => threadView(t))}
+
+              <div className="thread composerBox">
+                <div className="popupTitle">
+                  {tab === "discussion"
+                    ? "Post to the team discussion"
+                    : `Comment on page ${newPage}`}
+                </div>
+                {!userId && (
+                  <div className="errorBox">
+                    Log in (top right) to write comments.
+                  </div>
+                )}
+                <textarea
+                  rows={3}
+                  value={draft}
+                  onChange={(e) => onDraftChange(e.target.value)}
+                  placeholder={
+                    tab === "discussion"
+                      ? "Start a discussion… type @ to mention a teammate"
+                      : "Write a comment about this page… type @ to mention someone"
+                  }
+                  disabled={!userId}
+                />
+                {mentionQuery !== null &&
+                  userId &&
+                  mentionMenuFor(mentionQuery, pickMainMention)}
+                {err && <div className="errorBox">{err}</div>}
+                <div className="popupActions">
+                  <label className="btn btnSmall">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      style={{ display: "none" }}
+                      onChange={pickMainAttach}
+                    />
+                    <span style={{ pointerEvents: "none" }}>
+                      {attachPath ? "Image attached" : "Attach image"}
+                    </span>
+                  </label>
+                  {attachPath && (
+                    <button className="btn btnSmall" onClick={() => setAttachPath(null)}>
+                      Remove image
+                    </button>
+                  )}
+                  <button
+                    className="btn btnSmall btnPrimary"
+                    disabled={busy || !userId || !draft.trim()}
+                    onClick={postMain}
+                  >
+                    {busy ? "Working…" : "Post"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+    </>
+  );
+}
