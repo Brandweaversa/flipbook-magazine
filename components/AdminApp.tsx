@@ -1,0 +1,677 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { supabase, supabaseReady, PAGES_BUCKET } from "@/lib/supabase";
+import { Book, LinkRow, PageRow } from "@/lib/types";
+import LoginBox from "./LoginBox";
+
+function slugify(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
+
+function pageUrl(path: string): string {
+  if (!supabase) return "";
+  return supabase.storage.from(PAGES_BUCKET).getPublicUrl(path).data.publicUrl;
+}
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export default function AdminApp() {
+  const [loading, setLoading] = useState(true);
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [userEmail, setUserEmail] = useState("");
+
+  const [books, setBooks] = useState<Book[]>([]);
+  const [activeId, setActiveId] = useState("");
+  const [pages, setPages] = useState<PageRow[]>([]);
+  const [links, setLinks] = useState<LinkRow[]>([]);
+
+  const [newTitle, setNewTitle] = useState("");
+  const [newSlug, setNewSlug] = useState("");
+  const [busyMsg, setBusyMsg] = useState("");
+  const [note, setNote] = useState("");
+  const [noteIsError, setNoteIsError] = useState(false);
+
+  // link editor
+  const [linkPageId, setLinkPageId] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [draftRect, setDraftRect] = useState<Rect | null>(null);
+  const [pendingRect, setPendingRect] = useState<Rect | null>(null);
+  const [linkUrl, setLinkUrl] = useState("");
+  const [linkLabel, setLinkLabel] = useState("");
+  const hotRef = useRef<HTMLDivElement | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+
+  function say(msg: string, isError = false) {
+    setNote(msg);
+    setNoteIsError(isError);
+    if (msg) {
+      setTimeout(() => {
+        setNote((current) => (current === msg ? "" : current));
+      }, 6000);
+    }
+  }
+
+  // ---------- session ----------
+  useEffect(() => {
+    let cancelled = false;
+    async function check() {
+      if (!supabase) {
+        setLoading(false);
+        return;
+      }
+      const { data } = await supabase.auth.getSession();
+      if (cancelled) return;
+      if (data?.session?.user) {
+        setLoggedIn(true);
+        setUserEmail(data.session.user.email || "");
+      }
+      setLoading(false);
+    }
+    check();
+    let unsub: (() => void) | null = null;
+    if (supabase) {
+      const { data } = supabase.auth.onAuthStateChange((_e, s) => {
+        setLoggedIn(Boolean(s?.user));
+        setUserEmail(s?.user?.email || "");
+        if (s?.user) loadBooks();
+      });
+      unsub = () => data.subscription.unsubscribe();
+    }
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---------- data ----------
+  async function loadBooks() {
+    if (!supabase) return;
+    const { data } = await supabase.from("books").select("*").order("created_at");
+    const rows = (data as Book[]) || [];
+    setBooks(rows);
+    setActiveId((cur) => cur || (rows.length ? rows[0].id : ""));
+  }
+
+  async function loadActive() {
+    if (!supabase || !activeId) {
+      setPages([]);
+      setLinks([]);
+      return;
+    }
+    const [{ data: pgs }, { data: lks }] = await Promise.all([
+      supabase.from("pages").select("*").eq("book_id", activeId).order("page_number"),
+      supabase.from("links").select("*").eq("book_id", activeId).order("page_number"),
+    ]);
+    setPages((pgs as PageRow[]) || []);
+    setLinks((lks as LinkRow[]) || []);
+  }
+
+  useEffect(() => {
+    loadActive();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  const activeBook = books.find((b) => b.id === activeId) || null;
+  const linkPage = pages.find((p) => p.id === linkPageId) || null;
+
+  // ---------- create magazine ----------
+  async function createBook(e: React.FormEvent) {
+    e.preventDefault();
+    if (!supabase) return;
+    const title = newTitle.trim();
+    const slug = (newSlug || slugify(title)).trim();
+    if (!title || !slug) {
+      say("Please enter a magazine title.", true);
+      return;
+    }
+    setBusyMsg("Creating magazine…");
+    const { data, error } = await supabase
+      .from("books")
+      .insert({ title, slug })
+      .select()
+      .single();
+    setBusyMsg("");
+    if (error) {
+      say(
+        error.message.includes("duplicate")
+          ? "That web address (slug) is already used. Pick a slightly different title or address."
+          : error.message,
+        true
+      );
+      return;
+    }
+    setNewTitle("");
+    setNewSlug("");
+    await loadBooks();
+    if (data) setActiveId((data as Book).id);
+    say(`Magazine "${title}" created. Now add your page images below.`);
+  }
+
+  // ---------- upload pages ----------
+  async function handleFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = e.target.files;
+    if (!files || !supabase || !activeBook) return;
+    const sorted = Array.from(files).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+    );
+    const images = sorted.filter((f) => f.type.startsWith("image/"));
+    if (images.length === 0) {
+      say("Those files are not images. Use JPG, PNG or WEBP files.", true);
+      e.target.value = "";
+      return;
+    }
+    const maxNow = pages.reduce((m, p) => Math.max(m, p.page_number), 0);
+    let done = 0;
+    let failed = 0;
+    for (let i = 0; i < images.length; i++) {
+      const f = images[i];
+      setBusyMsg(`Uploading page ${done + 1} of ${images.length}…`);
+      const safe = f.name.replace(/[^\w.\-]+/g, "-");
+      const path = `${activeBook.slug}/${Date.now()}-${i}-${safe}`;
+      const { error: upErr } = await supabase.storage
+        .from(PAGES_BUCKET)
+        .upload(path, f, { cacheControl: "3600", upsert: false });
+      if (upErr) {
+        failed++;
+        continue;
+      }
+      const { error: insErr } = await supabase.from("pages").insert({
+        book_id: activeBook.id,
+        page_number: maxNow + i + 1,
+        image_path: path,
+      });
+      if (insErr) {
+        failed++;
+        await supabase.storage.from(PAGES_BUCKET).remove([path]);
+        continue;
+      }
+      done++;
+    }
+    setBusyMsg("");
+    e.target.value = "";
+    await loadActive();
+    if (failed === 0) {
+      say(`${done} page${done === 1 ? "" : "s"} uploaded. They appear below in order.`);
+    } else {
+      say(`${done} uploaded, ${failed} failed. Try the failed ones again.`, true);
+    }
+  }
+
+  // ---------- reorder / delete pages ----------
+  async function renumberAll(bookId: string, ordered: PageRow[]) {
+    if (!supabase) return;
+    for (let i = 0; i < ordered.length; i++) {
+      await supabase.from("pages").update({ page_number: i + 1 + 10000 }).eq("id", ordered[i].id);
+    }
+    for (let i = 0; i < ordered.length; i++) {
+      await supabase.from("pages").update({ page_number: i + 1 }).eq("id", ordered[i].id);
+    }
+  }
+
+  async function movePage(index: number, dir: -1 | 1) {
+    const target = index + dir;
+    if (target < 0 || target >= pages.length) return;
+    const ordered = [...pages];
+    const tmp = ordered[index];
+    ordered[index] = ordered[target];
+    ordered[target] = tmp;
+    setPages(ordered);
+    if (activeBook) {
+      setBusyMsg("Saving new order…");
+      await renumberAll(activeBook.id, ordered);
+      setBusyMsg("");
+      await loadActive();
+    }
+  }
+
+  async function deletePage(page: PageRow) {
+    if (!supabase || !activeBook) return;
+    if (!confirm(`Delete page ${page.page_number}? This cannot be undone.`)) return;
+    setBusyMsg("Deleting page…");
+    await supabase.storage.from(PAGES_BUCKET).remove([page.image_path]);
+    await supabase.from("pages").delete().eq("id", page.id);
+    const remaining = pages.filter((p) => p.id !== page.id);
+    await renumberAll(activeBook.id, remaining);
+    setBusyMsg("");
+    await loadActive();
+    say("Page deleted and order fixed.");
+  }
+
+  async function deleteBook() {
+    if (!supabase || !activeBook) return;
+    if (
+      !confirm(
+        `Delete the whole magazine "${activeBook.title}" including all its pages, links and comments? This cannot be undone.`
+      )
+    )
+      return;
+    setBusyMsg("Deleting magazine…");
+    const { data: files } = await supabase.storage.from(PAGES_BUCKET).list(activeBook.slug);
+    if (files && files.length) {
+      await supabase
+        .storage
+        .from(PAGES_BUCKET)
+        .remove(files.map((f) => `${activeBook.slug}/${f.name}`));
+    }
+    await supabase.from("books").delete().eq("id", activeBook.id);
+    setActiveId("");
+    setBusyMsg("");
+    await loadBooks();
+    say("Magazine deleted.");
+  }
+
+  // ---------- links (hotspots) ----------
+  function hotCoords(e: React.MouseEvent): { x: number; y: number } | null {
+    const el = hotRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(100, ((e.clientX - r.left) / r.width) * 100)),
+      y: Math.max(0, Math.min(100, ((e.clientY - r.top) / r.height) * 100)),
+    };
+  }
+
+  function onHotDown(e: React.MouseEvent) {
+    if (!linkPage) return;
+    const c = hotCoords(e);
+    if (!c) return;
+    startRef.current = c;
+    setDragging(true);
+    setDraftRect({ x: c.x, y: c.y, w: 0, h: 0 });
+  }
+
+  function onHotMove(e: React.MouseEvent) {
+    if (!dragging || !startRef.current) return;
+    const c = hotCoords(e);
+    if (!c) return;
+    const s = startRef.current;
+    setDraftRect({
+      x: Math.min(s.x, c.x),
+      y: Math.min(s.y, c.y),
+      w: Math.abs(c.x - s.x),
+      h: Math.abs(c.y - s.y),
+    });
+  }
+
+  function onHotUp() {
+    if (!dragging) return;
+    setDragging(false);
+    startRef.current = null;
+    setDraftRect((r) => {
+      if (r && r.w > 1.5 && r.h > 1.5) setPendingRect(r);
+      return null;
+    });
+  }
+
+  async function saveLink() {
+    if (!supabase || !pendingRect || !activeBook || !linkPage) return;
+    const url = linkUrl.trim();
+    if (!url) {
+      say("Please type the web address the link should open.", true);
+      return;
+    }
+    const full = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+    const { error } = await supabase.from("links").insert({
+      book_id: activeBook.id,
+      page_number: linkPage.page_number,
+      label: linkLabel.trim() || null,
+      url: full,
+      x: Math.round(pendingRect.x * 100) / 100,
+      y: Math.round(pendingRect.y * 100) / 100,
+      w: Math.round(pendingRect.w * 100) / 100,
+      h: Math.round(pendingRect.h * 100) / 100,
+    });
+    if (error) {
+      say(error.message, true);
+      return;
+    }
+    setPendingRect(null);
+    setLinkUrl("");
+    setLinkLabel("");
+    await loadActive();
+    say("Link saved. Readers will see a clickable box there.");
+  }
+
+  async function deleteLink(id: string) {
+    if (!supabase) return;
+    await supabase.from("links").delete().eq("id", id);
+    await loadActive();
+    say("Link removed.");
+  }
+
+  // ---------- render ----------
+  if (!supabaseReady) {
+    return (
+      <div className="pageWrap">
+        <div className="card">
+          <h2>Setup incomplete</h2>
+          <p>
+            The app is missing its database settings. In Vercel, add{" "}
+            <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
+            <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code>, then redeploy. See your
+            Setup Guide (Part 4).
+          </p>
+          <Link className="btn" href="/">
+            Back to library
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="pageWrap">
+        <p className="muted">Loading admin area…</p>
+      </div>
+    );
+  }
+
+  if (!loggedIn) {
+    return (
+      <div className="pageWrap">
+        <header className="topbar">
+          <div className="brand">Admin area</div>
+          <Link className="btn btnGhost" href="/">
+            &larr; Library
+          </Link>
+        </header>
+        <div className="card" style={{ marginTop: 20 }}>
+          <LoginBox
+            hint="Use the account that was created for you in Supabase (Setup Guide, Part 2). If you have not created it yet, do Part 2 of the guide first."
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="pageWrap">
+      <header className="topbar">
+        <div className="brand">Admin area</div>
+        <div className="topActions">
+          {activeBook && (
+            <Link className="btn" href={`/read/${activeBook.slug}`}>
+              View magazine
+            </Link>
+          )}
+          <span className="muted small">{userEmail}</span>
+          <button
+            className="btn"
+            onClick={async () => {
+              await supabase?.auth.signOut();
+              setLoggedIn(false);
+            }}
+          >
+            Log out
+          </button>
+        </div>
+      </header>
+
+      {note && (
+        <div className={noteIsError ? "errorBox" : "card"} style={{ maxWidth: "100%", padding: "10px 14px" }}>
+          {note}
+        </div>
+      )}
+      {busyMsg && <div className="progressLine">{busyMsg}</div>}
+
+      <div className="adminGrid">
+        {/* left column */}
+        <div>
+          <div className="panel" style={{ marginBottom: 16 }}>
+            <h2>Create a new magazine</h2>
+            <form onSubmit={createBook}>
+              <label>Magazine title</label>
+              <input
+                type="text"
+                value={newTitle}
+                onChange={(e) => {
+                  setNewTitle(e.target.value);
+                  setNewSlug(slugify(e.target.value));
+                }}
+                placeholder="e.g. My Magazine - Issue 1"
+              />
+              <label>Web address (filled in for you)</label>
+              <input
+                type="text"
+                value={newSlug}
+                onChange={(e) => setNewSlug(e.target.value)}
+                placeholder="my-magazine-issue-1"
+              />
+              <div className="popupActions">
+                <button className="btn btnPrimary" type="submit">
+                  Create magazine
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="panel">
+            <h2>Your magazines</h2>
+            {books.length === 0 && (
+              <p className="muted small">Nothing yet. Create your first magazine above.</p>
+            )}
+            {books.map((b) => (
+              <div
+                key={b.id}
+                className={"bookRow" + (b.id === activeId ? " active" : "")}
+                onClick={() => setActiveId(b.id)}
+              >
+                <div>
+                  <div style={{ fontWeight: 600 }}>{b.title}</div>
+                  <div className="muted small">/read/{b.slug}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* right column */}
+        <div>
+          {!activeBook && (
+            <div className="panel">
+              <p className="muted">
+                Select or create a magazine on the left to manage its pages.
+              </p>
+            </div>
+          )}
+
+          {activeBook && (
+            <>
+              <div className="panel" style={{ marginBottom: 16 }}>
+                <h2>Pages of “{activeBook.title}”</h2>
+                <p className="muted small">
+                  Tip: name your files 01.jpg, 02.jpg, 03.jpg… so they upload in
+                  the right order. You can still fix the order afterwards with
+                  the arrow buttons.
+                </p>
+                <label className="dropHint">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={handleFiles}
+                  />
+                  <span className="btn btnPrimary" style={{ pointerEvents: "none" }}>
+                    Choose page images to upload
+                  </span>
+                  <div style={{ marginTop: 8 }}>
+                    Click the button and select one or many image files (JPG,
+                    PNG, WEBP). Hold Ctrl to select several at once.
+                  </div>
+                </label>
+
+                <div style={{ marginTop: 12 }}>
+                  {pages.length === 0 && (
+                    <p className="muted small">No pages uploaded yet.</p>
+                  )}
+                  {pages.map((p, i) => (
+                    <div key={p.id} className="pageRow">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img className="thumb" src={pageUrl(p.image_path)} alt={`Page ${p.page_number}`} />
+                      <div>
+                        <strong>Page {p.page_number}</strong>
+                        <div className="muted small">{p.image_path.split("/").pop()}</div>
+                      </div>
+                      <div className="arrowBtns">
+                        <button className="btn btnTiny" onClick={() => movePage(i, -1)} title="Move up">
+                          &uarr;
+                        </button>
+                        <button className="btn btnTiny" onClick={() => movePage(i, 1)} title="Move down">
+                          &darr;
+                        </button>
+                        <button className="btn btnTiny btnDanger" onClick={() => deletePage(p)}>
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="panel">
+                <h2>Clickable links on pages</h2>
+                <p className="muted small">
+                  Choose a page, drag a rectangle on it, then type the web
+                  address. Readers will see a highlighted box they can click.
+                </p>
+                <label>Page</label>
+                <select
+                  value={linkPageId}
+                  onChange={(e) => setLinkPageId(e.target.value)}
+                  style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid #c9cfda" }}
+                >
+                  <option value="">Choose a page…</option>
+                  {pages.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Page {p.page_number}
+                    </option>
+                  ))}
+                </select>
+
+                {linkPage && (
+                  <>
+                    <div
+                      className="hotspotWrap"
+                      ref={hotRef}
+                      onMouseDown={onHotDown}
+                      onMouseMove={onHotMove}
+                      onMouseUp={onHotUp}
+                      onMouseLeave={onHotUp}
+                      style={{ marginTop: 12, cursor: "crosshair" }}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        className="hotspotImg"
+                        src={pageUrl(linkPage.image_path)}
+                        alt={`Page ${linkPage.page_number}`}
+                        draggable={false}
+                      />
+                      {links
+                        .filter((l) => l.page_number === linkPage.page_number)
+                        .map((l) => (
+                          <div
+                            key={l.id}
+                            className="hotspotRect done"
+                            style={{ left: `${l.x}%`, top: `${l.y}%`, width: `${l.w}%`, height: `${l.h}%` }}
+                          >
+                            <button
+                              className="btn btnTiny btnDanger hotspotDelete"
+                              onClick={() => deleteLink(l.id)}
+                              title="Remove this link"
+                            >
+                              x
+                            </button>
+                          </div>
+                        ))}
+                      {draftRect && (
+                        <div
+                          className="hotspotRect"
+                          style={{
+                            left: `${draftRect.x}%`,
+                            top: `${draftRect.y}%`,
+                            width: `${draftRect.w}%`,
+                            height: `${draftRect.h}%`,
+                          }}
+                        />
+                      )}
+                    </div>
+
+                    {pendingRect && (
+                      <div style={{ marginTop: 10 }}>
+                        <label>Web address to open</label>
+                        <input
+                          type="text"
+                          value={linkUrl}
+                          onChange={(e) => setLinkUrl(e.target.value)}
+                          placeholder="https://example.com"
+                        />
+                        <label>Small label (optional)</label>
+                        <input
+                          type="text"
+                          value={linkLabel}
+                          onChange={(e) => setLinkLabel(e.target.value)}
+                          placeholder="e.g. Visit our shop"
+                        />
+                        <div className="popupActions">
+                          <button className="btn btnPrimary btnSmall" onClick={saveLink}>
+                            Save link
+                          </button>
+                          <button className="btn btnSmall" onClick={() => setPendingRect(null)}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div style={{ marginTop: 12 }}>
+                  {links
+                    .filter((l) => !linkPage || l.page_number === linkPage.page_number)
+                    .map((l) => (
+                      <div key={l.id} className="linkItem">
+                        <span>
+                          <strong>Page {l.page_number}</strong> · {l.label || "link"} ·{" "}
+                          <a href={l.url} target="_blank" rel="noopener noreferrer">
+                            {l.url}
+                          </a>
+                        </span>
+                        <button
+                          className="btn btnTiny btnDanger"
+                          style={{ marginLeft: "auto" }}
+                          onClick={() => deleteLink(l.id)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              </div>
+
+              <div className="panel" style={{ marginTop: 16 }}>
+                <h2>Danger zone</h2>
+                <button className="btn btnDanger" onClick={deleteBook}>
+                  Delete this whole magazine
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

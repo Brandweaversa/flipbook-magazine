@@ -1,0 +1,712 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { supabase, supabaseReady } from "@/lib/supabase";
+import { Book, CommentRow, LinkRow, PageRow } from "@/lib/types";
+import LoginBox from "./LoginBox";
+
+declare global {
+  interface Window {
+    jQuery?: any;
+  }
+}
+
+let scriptsPromise: Promise<void> | null = null;
+
+function loadTurnScripts(): Promise<void> {
+  if (!scriptsPromise) {
+    scriptsPromise = new Promise<void>((resolve, reject) => {
+      const j = document.createElement("script");
+      j.src = "/jquery.min.js";
+      j.onload = () => {
+        const t = document.createElement("script");
+        t.src = "/turn.min.js";
+        t.onload = () => resolve();
+        t.onerror = () => reject(new Error("turn.js failed to load"));
+        document.head.appendChild(t);
+      };
+      j.onerror = () => reject(new Error("jQuery failed to load"));
+      document.head.appendChild(j);
+    });
+  }
+  return scriptsPromise;
+}
+
+function imgUrl(path: string): string {
+  if (!supabase) return "";
+  return supabase.storage.from("magazine-pages").getPublicUrl(path).data.publicUrl;
+}
+
+function keyOf(c: { x: number | null; y: number | null }): string {
+  return `${Math.round((c.x || 0) / 4)}_${Math.round((c.y || 0) / 4)}`;
+}
+
+interface ComposerState {
+  page: number;
+  x: number;
+  y: number;
+  left: number;
+  top: number;
+}
+interface PinPopState {
+  left: number;
+  top: number;
+  page: number;
+  key: string;
+}
+
+function clampLeft(px: number): number {
+  const max = (typeof window !== "undefined" ? window.innerWidth : 1200) - 316;
+  return Math.max(8, Math.min(max, px));
+}
+function clampTop(px: number): number {
+  const max = (typeof window !== "undefined" ? window.innerHeight : 800) - 240;
+  return Math.max(8, Math.min(max, px));
+}
+
+export default function Reader({ slug }: { slug: string }) {
+  const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
+  const [errMsg, setErrMsg] = useState("");
+  const [book, setBook] = useState<Book | null>(null);
+  const [pageCount, setPageCount] = useState(0);
+  const [links, setLinks] = useState<LinkRow[]>([]);
+  const [comments, setComments] = useState<CommentRow[]>([]);
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
+  const [commentMode, setCommentMode] = useState(false);
+  const [toast, setToast] = useState("");
+  const [pageLabel, setPageLabel] = useState("");
+  const [showLogin, setShowLogin] = useState(false);
+  const [welcomeBack, setWelcomeBack] = useState<number | null>(null);
+  const [composer, setComposer] = useState<ComposerState | null>(null);
+  const [pinPop, setPinPop] = useState<PinPopState | null>(null);
+  const [draft, setDraft] = useState("");
+
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const flipRef = useRef<HTMLDivElement | null>(null);
+  const bookIdRef = useRef("");
+  const pagesRef = useRef<PageRow[]>([]);
+  const linksRef = useRef<LinkRow[]>([]);
+  const commentsRef = useRef<CommentRow[]>([]);
+  const userIdRef = useRef<string | null>(null);
+  const commentModeRef = useRef(false);
+  const initedRef = useRef(false);
+  const aspectRef = useRef(0.72);
+  const rebuildRef = useRef<(() => void) | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 4000);
+  }
+
+  function applyComments(rows: CommentRow[]) {
+    commentsRef.current = rows;
+    setComments(rows);
+  }
+
+  async function refreshComments() {
+    if (!supabase || !bookIdRef.current) return;
+    const { data } = await supabase
+      .from("comments")
+      .select("*")
+      .eq("book_id", bookIdRef.current)
+      .order("created_at", { ascending: true });
+    applyComments((data as CommentRow[]) || []);
+  }
+
+  async function saveState(pageNum: number) {
+    if (!supabase || !userIdRef.current || !bookIdRef.current) return;
+    try {
+      await supabase.from("states").upsert(
+        {
+          book_id: bookIdRef.current,
+          user_id: userIdRef.current,
+          page_number: pageNum,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "book_id,user_id" }
+      );
+    } catch {
+      /* saving state is best-effort */
+    }
+  }
+
+  function toggleComments() {
+    const next = !commentMode;
+    setCommentMode(next);
+    commentModeRef.current = next;
+    if (next) {
+      setPinPop(null);
+      setComposer(null);
+      showToast("Comment mode is ON - click any spot on a page to write a comment there.");
+    } else {
+      showToast("Comment mode is OFF.");
+    }
+  }
+
+  async function postComment() {
+    const body = draft.trim();
+    if (!body || !composer || !supabase || !userIdRef.current) {
+      if (!userIdRef.current) showToast("Please log in first to comment.");
+      return;
+    }
+    const { error } = await supabase.from("comments").insert({
+      book_id: bookIdRef.current,
+      page_number: composer.page,
+      user_id: userIdRef.current,
+      email: sessionEmail,
+      body,
+      x: composer.x,
+      y: composer.y,
+    });
+    if (error) {
+      showToast("Could not post the comment. Make sure you are logged in.");
+      return;
+    }
+    setDraft("");
+    setComposer(null);
+    await refreshComments();
+    showToast("Comment posted.");
+  }
+
+  async function deleteComment(id: string) {
+    if (!supabase) return;
+    await supabase.from("comments").delete().eq("id", id);
+    await refreshComments();
+    setPinPop(null);
+    showToast("Comment deleted.");
+  }
+
+  async function signOut() {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setSessionEmail(null);
+    userIdRef.current = null;
+    setWelcomeBack(null);
+    showToast("Logged out.");
+  }
+
+  function onSignedIn(email: string, userId: string) {
+    setSessionEmail(email);
+    userIdRef.current = userId;
+    setShowLogin(false);
+    showToast(`Logged in as ${email}`);
+    if (supabase && bookIdRef.current) {
+      supabase
+        .from("states")
+        .select("*")
+        .eq("book_id", bookIdRef.current)
+        .eq("user_id", userId)
+        .maybeSingle()
+        .then(({ data }: { data: any }) => {
+          if (data && data.page_number > 1) setWelcomeBack(data.page_number);
+        });
+    }
+  }
+
+  function prevNext(dir: number) {
+    if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+    const f = window.jQuery(flipRef.current);
+    if (dir < 0) f.turn("previous");
+    else f.turn("next");
+  }
+
+  function continueReading() {
+    if (welcomeBack && flipRef.current && window.jQuery && initedRef.current) {
+      window.jQuery(flipRef.current).turn("page", welcomeBack);
+    }
+    setWelcomeBack(null);
+  }
+
+  const pinComments = pinPop
+    ? comments.filter((c) => c.page_number === pinPop.page && keyOf(c) === pinPop.key)
+    : [];
+
+  // -------- rebuild overlays whenever data or mode changes --------
+  useEffect(() => {
+    if (initedRef.current && rebuildRef.current) rebuildRef.current();
+  }, [links, comments, commentMode]);
+
+  // -------- main boot --------
+  useEffect(() => {
+    let cancelled = false;
+
+    function computeSize(aspect: number) {
+      const vw = Math.min(wrapRef.current ? wrapRef.current.clientWidth : 1000, 1160);
+      const vh = Math.max(320, window.innerHeight * 0.72);
+      const single = window.innerWidth < 760;
+      let pageW = single ? Math.min(vw - 16, 640) : Math.min((vw - 24) / 2, 570);
+      let pageH = pageW / aspect;
+      if (pageH > vh) {
+        pageH = vh;
+        pageW = pageH * aspect;
+      }
+      return {
+        w: Math.round(single ? pageW : pageW * 2),
+        h: Math.round(pageH),
+        single,
+      };
+    }
+
+    function updateLabel() {
+      if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+      let view: number[] = [];
+      try {
+        view = window.jQuery(flipRef.current).turn("view");
+      } catch {
+        return;
+      }
+      const vis = view.filter((n: number) => n > 0);
+      const total = pagesRef.current.length;
+      if (vis.length === 0) return;
+      if (vis.length === 2) setPageLabel(`Pages ${vis[0]}-${vis[1]} of ${total}`);
+      else setPageLabel(`Page ${vis[0]} of ${total}`);
+    }
+
+    function rebuildOverlays() {
+      const flip = flipRef.current;
+      if (!flip) return;
+      flip.querySelectorAll(".ovl").forEach((n) => n.remove());
+      const allLinks = linksRef.current;
+      const allComments = commentsRef.current;
+      flip.querySelectorAll<HTMLElement>(".pageDiv").forEach((pd) => {
+        const pn = Number(pd.dataset.pageNumber);
+
+        allLinks
+          .filter((l) => l.page_number === pn)
+          .forEach((l) => {
+            const box = document.createElement("div");
+            box.className = "ovl linkHotspot";
+            box.style.left = l.x + "%";
+            box.style.top = l.y + "%";
+            box.style.width = l.w + "%";
+            box.style.height = l.h + "%";
+            if (l.label) box.title = l.label;
+            box.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              if (!commentModeRef.current && l.url) {
+                window.open(l.url, "_blank", "noopener");
+              }
+            });
+            pd.appendChild(box);
+          });
+
+        const groups = new Map<string, CommentRow[]>();
+        allComments
+          .filter((c) => c.page_number === pn)
+          .forEach((c) => {
+            const k = keyOf(c);
+            const arr = groups.get(k) || [];
+            arr.push(c);
+            groups.set(k, arr);
+          });
+        groups.forEach((arr, k) => {
+          const c0 = arr[0];
+          const pin = document.createElement("button");
+          pin.className = "ovl commentPin";
+          pin.textContent = String(arr.length);
+          pin.style.left = (c0.x || 0) + "%";
+          pin.style.top = (c0.y || 0) + "%";
+          pin.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const r = pin.getBoundingClientRect();
+            setComposer(null);
+            setPinPop({ left: r.left, top: r.top, page: pn, key: k });
+          });
+          pd.appendChild(pin);
+        });
+      });
+    }
+
+    function buildAndInit(aspect: number) {
+      if (cancelled || !window.jQuery || !flipRef.current) return;
+      aspectRef.current = aspect;
+      const pages = pagesRef.current;
+      pages.forEach((p) => {
+        const d = document.createElement("div");
+        d.className = "pageDiv";
+        d.dataset.pageNumber = String(p.page_number);
+        d.style.backgroundImage = `url("${imgUrl(p.image_path)}")`;
+        flipRef.current!.appendChild(d);
+      });
+      const size = computeSize(aspect);
+      window.jQuery(flipRef.current).turn({
+        width: size.w,
+        height: size.h,
+        autoCenter: true,
+        display: size.single ? "single" : "double",
+        elevation: 50,
+        duration: 800,
+        gradients: true,
+        acceleration: true,
+        when: {
+          turned: function (_e: unknown, _page: number) {
+            updateLabel();
+            if (flipRef.current && window.jQuery) {
+              try {
+                const view: number[] = window.jQuery(flipRef.current).turn("view");
+                const vis = view.filter((n: number) => n > 0);
+                if (vis.length) saveState(vis[0]);
+              } catch {
+                /* ignore */
+              }
+            }
+          },
+        },
+      });
+      initedRef.current = true;
+      rebuildRef.current = rebuildOverlays;
+      rebuildOverlays();
+      updateLabel();
+      setPhase("ready");
+    }
+
+    async function boot() {
+      if (!supabase) {
+        setErrMsg(
+          "The app is missing its database settings. In Vercel, add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY, then redeploy. See your Setup Guide (Part 4)."
+        );
+        setPhase("error");
+        return;
+      }
+      const { data: sessData } = await supabase.auth.getSession();
+      const sess = sessData?.session;
+      if (!cancelled && sess?.user) {
+        setSessionEmail(sess.user.email || null);
+        userIdRef.current = sess.user.id;
+      }
+
+      const { data: bk } = await supabase
+        .from("books")
+        .select("*")
+        .eq("slug", slug)
+        .maybeSingle();
+      if (cancelled) return;
+      if (!bk) {
+        setErrMsg("Magazine not found. Check the address, or create the magazine in the Admin area first.");
+        setPhase("error");
+        return;
+      }
+      const bookRow = bk as Book;
+      setBook(bookRow);
+      bookIdRef.current = bookRow.id;
+
+      const { data: pgs } = await supabase
+        .from("pages")
+        .select("*")
+        .eq("book_id", bookRow.id)
+        .order("page_number", { ascending: true });
+      if (cancelled) return;
+      const pages = (pgs as PageRow[]) || [];
+      pagesRef.current = pages;
+      setPageCount(pages.length);
+      if (pages.length === 0) {
+        setErrMsg("This magazine has no pages yet. Upload page images in the Admin area.");
+        setPhase("error");
+        return;
+      }
+
+      const [{ data: lks }, { data: cms }] = await Promise.all([
+        supabase.from("links").select("*").eq("book_id", bookRow.id),
+        supabase.from("comments").select("*").eq("book_id", bookRow.id).order("created_at"),
+      ]);
+      if (cancelled) return;
+      linksRef.current = (lks as LinkRow[]) || [];
+      setLinks(linksRef.current);
+      applyComments((cms as CommentRow[]) || []);
+
+      if (sess?.user) {
+        const { data: st } = await supabase
+          .from("states")
+          .select("*")
+          .eq("book_id", bookRow.id)
+          .eq("user_id", sess.user.id)
+          .maybeSingle();
+        if (!cancelled && st && st.page_number > 1) {
+          setWelcomeBack(st.page_number);
+        }
+      }
+
+      try {
+        await loadTurnScripts();
+      } catch {
+        if (!cancelled) {
+          setErrMsg("The page-flipping library failed to load. Refresh the page and try again.");
+          setPhase("error");
+        }
+        return;
+      }
+      if (cancelled) return;
+
+      const first = new Image();
+      first.onload = () =>
+        buildAndInit(first.naturalWidth / Math.max(1, first.naturalHeight));
+      first.onerror = () => buildAndInit(0.72);
+      first.src = imgUrl(pages[0].image_path);
+    }
+
+    function onResize() {
+      if (!initedRef.current || !flipRef.current || !window.jQuery) return;
+      const size = computeSize(aspectRef.current);
+      const f = window.jQuery(flipRef.current);
+      try {
+        const cur = f.turn("display");
+        if ((cur === "single") !== size.single) {
+          f.turn("display", size.single ? "single" : "double");
+        }
+        f.turn("size", size.w, size.h);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    function onClick(ev: MouseEvent) {
+      const t = ev.target as HTMLElement;
+      if (!commentModeRef.current) return;
+      if (t.closest(".commentPin") || t.closest(".linkHotspot")) return;
+      const pd = t.closest(".pageDiv") as HTMLElement | null;
+      if (!pd) return;
+      const r = pd.getBoundingClientRect();
+      const x = ((ev.clientX - r.left) / Math.max(1, r.width)) * 100;
+      const y = ((ev.clientY - r.top) / Math.max(1, r.height)) * 100;
+      setPinPop(null);
+      setComposer({
+        page: Number(pd.dataset.pageNumber),
+        x: Math.max(0, Math.min(100, x)),
+        y: Math.max(0, Math.min(100, y)),
+        left: ev.clientX,
+        top: ev.clientY,
+      });
+    }
+
+    function onKey(ev: KeyboardEvent) {
+      if (!initedRef.current) return;
+      const tag = (ev.target as HTMLElement)?.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT") return;
+      if (ev.key === "ArrowLeft") prevNext(-1);
+      if (ev.key === "ArrowRight") prevNext(1);
+    }
+
+    boot();
+
+    window.addEventListener("resize", onResize);
+    document.addEventListener("keydown", onKey);
+    const flipEl = flipRef.current;
+    flipEl?.addEventListener("click", onClick);
+
+    let unsub: (() => void) | null = null;
+    if (supabase) {
+      const { data } = supabase.auth.onAuthStateChange((_e, s) => {
+        setSessionEmail(s?.user?.email || null);
+        userIdRef.current = s?.user?.id || null;
+      });
+      unsub = () => data.subscription.unsubscribe();
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("keydown", onKey);
+      flipEl?.removeEventListener("click", onClick);
+      if (unsub) unsub();
+      if (initedRef.current && flipRef.current && window.jQuery) {
+        try {
+          window.jQuery(flipRef.current).turn("destroy").empty();
+        } catch {
+          /* ignore */
+        }
+      }
+      initedRef.current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug]);
+
+  if (!supabaseReady) {
+    return (
+      <div className="pageWrap">
+        <div className="card">
+          <h2>Setup incomplete</h2>
+          <p>
+            The app is missing its database settings. In Vercel, add{" "}
+            <code>NEXT_PUBLIC_SUPABASE_URL</code> and{" "}
+            <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code>, then redeploy. See your
+            Setup Guide (Part 4).
+          </p>
+          <Link className="btn" href="/">
+            Back to library
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  if (phase === "loading") {
+    return (
+      <div className="pageWrap">
+        <p className="muted">Loading magazine…</p>
+      </div>
+    );
+  }
+
+  if (phase === "error") {
+    return (
+      <div className="pageWrap">
+        <div className="card">
+          <h2>Oops</h2>
+          <p>{errMsg}</p>
+          <Link className="btn" href="/">
+            Back to library
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <header className="topbar readerBar">
+        <Link href="/" className="btn btnGhost">
+          &larr; Library
+        </Link>
+        <div className="topTitle">{book?.title}</div>
+        <div className="topActions">
+          <span className="pageLabel">{pageLabel}</span>
+          <button className="btn" onClick={() => prevNext(-1)}>
+            &lsaquo; Prev
+          </button>
+          <button className="btn" onClick={() => prevNext(1)}>
+            Next &rsaquo;
+          </button>
+          <button
+            className={"btn " + (commentMode ? "btnPrimary" : "")}
+            onClick={toggleComments}
+          >
+            {commentMode ? "Comments: ON" : "Comments: OFF"}
+          </button>
+          {sessionEmail ? (
+            <>
+              <span className="muted small">{sessionEmail}</span>
+              <button className="btn btnGhost" onClick={signOut}>
+                Log out
+              </button>
+            </>
+          ) : (
+            <button className="btn btnPrimary" onClick={() => setShowLogin(true)}>
+              Log in
+            </button>
+          )}
+        </div>
+      </header>
+
+      {commentMode && (
+        <div className="modeBanner">
+          <strong>Comment mode is ON.</strong>
+          <span>
+            Click any spot on a page to write a comment there. Links are paused
+            while commenting.
+          </span>
+          <button className="btn btnSmall" onClick={toggleComments}>
+            Turn off
+          </button>
+        </div>
+      )}
+
+      {!commentMode && welcomeBack !== null && (
+        <div className="modeBanner welcomeBanner">
+          <span>Welcome back! You stopped at page {welcomeBack}.</span>
+          <button className="btn btnSmall btnPrimary" onClick={continueReading}>
+            Continue reading
+          </button>
+          <button className="btn btnSmall" onClick={() => setWelcomeBack(null)}>
+            Start over
+          </button>
+        </div>
+      )}
+
+      <div className={"readerStage" + (commentMode ? " commentModeOn" : "")} ref={wrapRef}>
+        <div id="flipbook" ref={flipRef} />
+      </div>
+
+      {toast && <div className="toast">{toast}</div>}
+
+      {composer && (
+        <div className="popup" style={{ left: clampLeft(composer.left), top: clampTop(composer.top) }}>
+          <div className="popupTitle">New comment - page {composer.page}</div>
+          {!sessionEmail && (
+            <div className="errorBox">You need to log in to post a comment.</div>
+          )}
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            rows={3}
+            placeholder="Write your comment…"
+            autoFocus
+          />
+          <div className="popupActions">
+            <button className="btn btnSmall btnPrimary" onClick={postComment}>
+              Post comment
+            </button>
+            <button className="btn btnSmall" onClick={() => setComposer(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pinPop && (
+        <div className="popup" style={{ left: clampLeft(pinPop.left), top: clampTop(pinPop.top) }}>
+          <div className="popupTitle">Comments - page {pinPop.page}</div>
+          {pinComments.length === 0 && <p className="muted small">No comments here.</p>}
+          {pinComments.map((c) => (
+            <div key={c.id} className="commentItem">
+              <div className="commentMeta">
+                {c.email || "Anonymous"} · {new Date(c.created_at).toLocaleString()}
+              </div>
+              <div>{c.body}</div>
+              {userIdRef.current === c.user_id && (
+                <button className="btn btnTiny btnDanger" onClick={() => deleteComment(c.id)}>
+                  Delete
+                </button>
+              )}
+            </div>
+          ))}
+          <div className="popupActions">
+            <button
+              className="btn btnSmall"
+              onClick={() => {
+                const first = pinComments[0];
+                setComposer({
+                  page: pinPop.page,
+                  x: first?.x ?? 50,
+                  y: first?.y ?? 50,
+                  left: pinPop.left,
+                  top: pinPop.top,
+                });
+                setPinPop(null);
+              }}
+            >
+              Add comment here
+            </button>
+            <button className="btn btnSmall" onClick={() => setPinPop(null)}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showLogin && (
+        <div className="modalBack" onClick={() => setShowLogin(false)}>
+          <div className="modalCard" onClick={(e) => e.stopPropagation()}>
+            <LoginBox
+              hint="Accounts are created in Supabase by the magazine owner (Setup Guide, Part 2)."
+              onSignedIn={onSignedIn}
+              onCancel={() => setShowLogin(false)}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
