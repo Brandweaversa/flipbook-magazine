@@ -688,7 +688,7 @@ label {
   width: 380px;
   max-width: 94vw;
   background: #fff;
-  z-index: 65;
+  z-index: 999;
   box-shadow: -8px 0 30px rgba(0, 0, 0, 0.22);
   display: flex;
   flex-direction: column;
